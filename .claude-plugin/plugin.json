@@ -6,5 +6,6 @@
   "author": {
     "name": "Paid Communications"
   },
-  "homepage": "https://dashera.com"
+  "homepage": "https://dashera.com",
+  "license": "MIT"
 }
