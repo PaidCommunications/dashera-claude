@@ -1,5 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
-import { ENDED_STATUS } from '../hooks/register'
+import { POLL_MS, ENDED_STATUS } from '../hooks/register'
 import { PLUGIN_VERSION } from '../hooks/version'
 
 // 0.2.15 (Julian, 7 Nov 2026): every check carries the plugin's version, and
@@ -18,7 +18,7 @@ const setup = (on: Parameters<Parameters<typeof test>[1]>[1]) => {
 
 test('the version is a plain dotted number', () => {
   expect(PLUGIN_VERSION).toMatch(/^\d+\.\d+\.\d+$/)
-  expect(PLUGIN_VERSION).toBe('0.3.9')
+  expect(PLUGIN_VERSION).toBe('0.3.10')
 })
 
 test('sends its own version with every check, beside the conversation id', async ($, on) => {
@@ -32,7 +32,7 @@ test('sends its own version with every check, beside the conversation id', async
   })
   on('ui.status', () => ({ value: undefined }))
   await $.session.start({ cwd: '/w', surface: 'desktop', isInteractive: true })
-  await clock.advance(6_000 + 2 * 15_000)
+  await clock.advance(6_000 + 2 * POLL_MS)
   expect(checks.length).toBeGreaterThanOrEqual(2)
   for (const c of checks) {
     expect(c['version']).toBe(PLUGIN_VERSION)
@@ -66,13 +66,13 @@ test('an ended session stops checking until the next prompt here', async ($, on)
   expect(calls).toBe(1)
   expect(statuses.at(-1)).toBe(ENDED_STATUS)
   // Quiet while ended: no checks at all.
-  await clock.advance(5 * 15_000)
+  await clock.advance(5 * POLL_MS)
   expect(calls).toBe(1)
   // The person pastes the connect prompt: checks resume.
   ended = false
   await $.classic.UserPromptSubmit({ prompt: 'Connect this conversation to Dashera live' } as never)
-  await clock.advance(15_000)
+  await clock.advance(POLL_MS)
   expect(calls).toBe(2)
-  await clock.advance(15_000)
+  await clock.advance(POLL_MS)
   expect(calls).toBe(3)
 })

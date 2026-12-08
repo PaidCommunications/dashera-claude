@@ -1,5 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
-import { notConnectedNote, STAND_DOWN_RECHECK_MS, STAND_DOWN_STATUS, wakePrompt } from '../hooks/register'
+import { POLL_MS, notConnectedNote, STAND_DOWN_RECHECK_MS, STAND_DOWN_STATUS, wakePrompt } from '../hooks/register'
 
 // 0.3.5 (HG task 17215051, 12 Nov 2026): a copy Dashera tells to stand down
 // stops checking; an unconnected conversation's agent hears it once, after
@@ -40,7 +40,7 @@ test('standDown: stops checking, says so once, asks every 10 minutes, and comes 
 
   // Work waits, but Dashera says another copy is the one woken.
   answer = { pending: false, marker: null, standDown: true }
-  await clock.advance(15_000)
+  await clock.advance(POLL_MS)
   const atStandDown = checks
   expect(statuses.filter(s => s === STAND_DOWN_STATUS)).toHaveLength(1)
 
@@ -59,7 +59,7 @@ test('standDown: stops checking, says so once, asks every 10 minutes, and comes 
   answer = { pending: true, marker: 'm1' }
   await clock.advance(STAND_DOWN_RECHECK_MS)
   const resumedAt = checks
-  await clock.advance(60_000)
+  await clock.advance(3 * POLL_MS)
   expect(checks).toBeGreaterThanOrEqual(resumedAt + 3)
   expect(prompts).toEqual([wakePrompt()])
 })
@@ -77,11 +77,19 @@ test('standDown drops a wake-up this copy was waiting to send', async ($, on) =>
     prompts.push(e.text)
     return { text: e.text }
   })
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
   on('ui.status', () => ({ value: undefined }))
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
-  // The burst's 20-second wait starts at the first check (5 s).
-  await clock.advance(6_000)
+  // A turn of its own is running, so the wake-up waits for it after the
+  // burst's 20-second wait (which starts at the first check, 5 s).
+  await $.turn.start({ text: 'busy', turnId: 'busy-1' })
+  await clock.advance(6_000 + 25_000)
+  expect(prompts).toHaveLength(0)
+  // The next check says another copy is the one woken: the held wake-up goes.
   answer = { pending: false, marker: null, standDown: true }
+  await clock.advance(POLL_MS)
+  await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: 'busy-1', reason: 'answer' as const })
   await clock.advance(60_000)
   expect(prompts).toHaveLength(0)
 })
@@ -112,7 +120,7 @@ test('not connected: the agent that tried to connect hears it once, with the plu
 
   // The agent calls wake_status itself (the connect read-me's first step).
   await $.tool.call({ tool: TOOL, folder: 'w' } as never)
-  await clock.advance(16_000)
+  await clock.advance(POLL_MS + 1_000)
   expect(prompts).toEqual([notConnectedNote('S-2AFF27')])
   expect(prompts[0]).toContain('S-2AFF27')
 

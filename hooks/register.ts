@@ -2,7 +2,7 @@ import type { Register, Timer } from 'claude-code'
 import type { LiveCopyLease } from '../types'
 import { PLUGIN_VERSION } from './version'
 
-// Dashera wake-ups (1 Nov 2026). Every 15 seconds (30 until 5 Nov 2026), between turns, ask the
+// Dashera wake-ups (1 Nov 2026). Every 30 seconds (15 from 5 Nov to 8 Dec 2026), between turns, ask the
 // Dashera connector's wake_status tool "is anything new waiting for me?".
 // It answers yes/no and an opaque marker, nothing else. When the answer is
 // yes with a marker not seen before, start one turn with the fixed prompt
@@ -178,7 +178,9 @@ export function wakePrompt(organizationIds?: unknown): string {
   }
   return `New activity in Dashera (organization ids ${ids.join(', ')}). Run check_in with brief: true in each, passing its id as organization.`
 }
-const POLL_MS = 15_000
+// 30 s since 0.3.10 (8 Dec 2026): half the check-in load of 15 s. A wake-up
+// still comes within about a minute; the lease timings follow it.
+export const POLL_MS = 30_000
 // Never two wake-ups closer than this, however busy Dashera gets (2 minutes
 // until 0.3.3, which held a new item up to 2 minutes behind the last wake).
 export const MIN_GAP_MS = 30_000
@@ -623,9 +625,9 @@ export const STAND_DOWN_STATUS =
 /** The lease: which copy checks for this session. Session-scoped, never across conversations. */
 const LEASE = { plugin: 'dashera', key: 'liveCopy' } as const
 /** Another copy's lease renewed less than this long ago: this copy doesn't check. */
-export const LEASE_FRESH_MS = 15_000
+export const LEASE_FRESH_MS = POLL_MS
 /** A lease not renewed for more than this long is taken over. */
-export const LEASE_STALE_MS = 30_000
+export const LEASE_STALE_MS = 2 * POLL_MS
 /** What a copy that waits for the lease shows. */
 export const OTHER_COPY_STATUS = 'Live on Dashera: another copy is active'
 /** What a copy whose prompts don't enter shows while it waits. */
@@ -1360,7 +1362,7 @@ export const register: Register = on => {
         // A check that never answers must not stop the next ones: in a cloud
         // session a hung call held every later check for 6 minutes and the
         // session showed as not live (HG, 2 Nov 2026). Give up after 12 s,
-        // inside one 15-second tick; the next tick asks again.
+        // inside one tick; the next tick asks again.
         const TIMED_OUT: Reply = { text: 'timed out', failed: true }
         const askWithin = async (name: string, extra: Record<string, string | boolean>) =>
           (await within(ask(name, extra), 12_000)) ?? TIMED_OUT

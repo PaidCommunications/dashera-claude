@@ -1,7 +1,7 @@
 import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
-import { STUCK_TURN_MS, turnStartedAtToSend, wakePrompt } from '../hooks/register'
+import { POLL_MS, STUCK_TURN_MS, turnStartedAtToSend, wakePrompt } from '../hooks/register'
 
 // 0.3.6 (Who gets it receipts, 12 Nov 2026): the checks already running
 // carry the turn report: turnStartedAt while a main-loop turn runs, "none"
@@ -60,11 +60,11 @@ test("a turn's start goes with the next check, on every check while it runs, and
   expect(calls.at(-1)!.turnStartedAt).toBeUndefined()
   const startedAt = clock.now()
   await $.turn.start({ text: 'my own question', turnId: 't1' })
-  await clock.advance(15_000)
+  await clock.advance(POLL_MS)
   const iso = new Date(startedAt).toISOString()
   expect(calls.at(-1)!.turnStartedAt).toBe(iso)
   // Still running: every check says so (Dashera forgets a turn after 90 s).
-  await clock.advance(15_000)
+  await clock.advance(POLL_MS)
   expect(calls.at(-1)!.turnStartedAt).toBe(iso)
   await $.turn.complete(done('t1'))
   await clock.advance(2_000)
@@ -138,7 +138,7 @@ test('a Dashera whose tool predates the report gets neither field', async ($, on
 test('a copy that stands down sends no turn report', async ($, on) => {
   const { clock, state, calls } = await live($, on)
   state.answer = { pending: false, marker: null, standDown: true }
-  await clock.advance(15_000)
+  await clock.advance(POLL_MS)
   const at = calls.length
   await $.turn.start({ text: 'q', turnId: 'sd-1' })
   // The occasional check, 10 minutes on, carries nothing either.

@@ -1,5 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
-import {
+import { POLL_MS,
   lastCustomTitle,
   projectFolderOf,
   TITLE_MAX,
@@ -114,14 +114,14 @@ test('sends a changed title with the check, reading the tail at most once a minu
 
   // Unchanged: later checks don't repeat it, and the file isn't re-read
   // within the minute.
-  await clock.advance(2 * 15_000)
+  await clock.advance(2 * POLL_MS)
   expect(checks.length).toBeGreaterThanOrEqual(2)
   expect(checks.slice(1).every(c => !('title' in c))).toBe(true)
   expect(reads).toHaveLength(1)
 
   // Renamed here: within a minute the next check carries the new title, once.
   tail += `${row('Beta')}\n`
-  await clock.advance(TITLE_REFRESH_MS + 15_000)
+  await clock.advance(TITLE_REFRESH_MS + POLL_MS)
   const withTitle = checks.filter(c => 'title' in c)
   expect(withTitle).toHaveLength(2)
   expect(withTitle[1]!['title']).toBe('Beta')
@@ -167,12 +167,12 @@ test('puts a name the owner gave in Dashera on this conversation at the next pro
 
   // The owner renames the session on its card: the next prompt takes it.
   answer = { ...answer, session: { code: 'S-1', name: 'Imports (Julian)' }, name: 'Imports (Julian)', nameSource: 'owner' }
-  await clock.advance(15_000)
+  await clock.advance(POLL_MS)
   expect(await $.classic.UserPromptSubmit({ prompt: 'next' } as never)).toMatchObject({
     sessionTitle: 'Imports (Julian)',
   })
   // Once: the title is taken as set until the transcript says otherwise.
   expect(await $.classic.UserPromptSubmit({ prompt: 'again' } as never)).not.toHaveProperty('sessionTitle')
-  await clock.advance(15_000)
+  await clock.advance(POLL_MS)
   expect(await $.classic.SessionStart({ source: 'resume' } as never)).not.toHaveProperty('sessionTitle')
 })

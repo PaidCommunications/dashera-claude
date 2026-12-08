@@ -1,7 +1,7 @@
 import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
-import { ACTIVITY_LABELS, activityLabel, mcpPrefix } from '../hooks/register'
+import { POLL_MS, ACTIVITY_LABELS, activityLabel, mcpPrefix } from '../hooks/register'
 
 // 0.3.7 (Julian, 13 Nov 2026): while a turn runs, the checks already running
 // carry the KIND of the latest tool call as one fixed label (`activity`) and
@@ -74,14 +74,14 @@ test("the running turn's latest tool kind rides on the regular check, with its t
   await clock.advance(1_000)
   await $.tool.call({ tool: 'Read', file_path: '/Users/someone/secret-plan.md' })
   const readAt = clock.now()
-  await clock.advance(15_000)
+  await clock.advance(POLL_MS)
   const c = calls.at(-1)!
   expect(c.activity).toBe('Reading files')
   expect(c.activityAt).toBe(new Date(readAt).toISOString())
   expect(typeof c.turnStartedAt).toBe('string')
   // The latest call wins.
   await $.tool.call({ tool: 'Bash', command: 'rm -rf /tmp/private-build', description: 'clean' })
-  await clock.advance(15_000)
+  await clock.advance(POLL_MS)
   expect(calls.at(-1)!.activity).toBe('Running a command')
   await $.turn.complete(done('t1'))
 })
@@ -91,15 +91,15 @@ test('no tool input, file name, command, URL or content is ever sent', async ($,
   await $.turn.start({ text: 'q', turnId: 't2' })
   const secrets = ['/Users/someone/secret-plan.md', 'curl https://private.example/x?token=abc', 'https://private.example/page', 'TOP SECRET BODY']
   await $.tool.call({ tool: 'Read', file_path: secrets[0]! })
-  await clock.advance(15_000)
+  await clock.advance(POLL_MS)
   await $.tool.call({ tool: 'Bash', command: secrets[1]!, description: 'fetch' })
-  await clock.advance(15_000)
+  await clock.advance(POLL_MS)
   await $.tool.call({ tool: 'WebFetch', url: secrets[2]!, prompt: 'summarize' })
-  await clock.advance(15_000)
+  await clock.advance(POLL_MS)
   await $.tool.call({ tool: 'Write', file_path: '/Users/someone/notes.txt', content: secrets[3]! })
-  await clock.advance(15_000)
+  await clock.advance(POLL_MS)
   await $.turn.complete(done('t2'))
-  await clock.advance(15_000)
+  await clock.advance(POLL_MS)
   const sent = JSON.stringify(calls)
   for (const s of [...secrets, 'notes.txt', 'secret-plan', 'private.example', 'summarize', 'fetch"']) {
     expect(sent.includes(s)).toBe(false)
@@ -119,7 +119,7 @@ test('the activity clears when the turn ends and does not carry into the next tu
   const { clock, calls } = await live($, on)
   await $.turn.start({ text: 'q', turnId: 't3' })
   await $.tool.call({ tool: 'Edit', file_path: '/w/a.ts', old_string: 'a', new_string: 'b' })
-  await clock.advance(15_000)
+  await clock.advance(POLL_MS)
   expect(calls.at(-1)!.activity).toBe('Editing code')
   await $.turn.complete(done('t3'))
   await clock.advance(2_000)
@@ -130,7 +130,7 @@ test('the activity clears when the turn ends and does not carry into the next tu
   expect(calls.at(-1)!.activity).toBeUndefined()
   // A new turn starts without the old label until a tool runs in it.
   await $.turn.start({ text: 'again', turnId: 't4' })
-  await clock.advance(15_000)
+  await clock.advance(POLL_MS)
   expect(typeof calls.at(-1)!.turnStartedAt).toBe('string')
   expect(calls.at(-1)!.activity).toBeUndefined()
   expect(calls.at(-1)!.activityAt).toBeUndefined()
@@ -140,12 +140,12 @@ test('the activity clears when the turn ends and does not carry into the next tu
 test("a subagent's own calls and calls outside a turn set no activity", async ($, on) => {
   const { clock, calls } = await live($, on)
   await $.tool.call({ tool: 'Read', file_path: '/w/x' })
-  await clock.advance(15_000)
+  await clock.advance(POLL_MS)
   expect(calls.every(c => c.activity === undefined)).toBe(true)
   await $.turn.start({ text: 'q', turnId: 't5' })
   await $.tool.call({ tool: 'Agent', prompt: 'look around', description: 'explore', subagent_type: 'Explore' } as never)
   await $.tool.call({ tool: 'Grep', pattern: 'x', agentId: 'sub-1' } as never)
-  await clock.advance(15_000)
+  await clock.advance(POLL_MS)
   expect(calls.at(-1)!.activity).toBe('Working with a sub-agent')
   await $.turn.complete(done('t5'))
 })

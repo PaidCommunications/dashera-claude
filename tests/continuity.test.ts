@@ -1,5 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
-import {
+import { POLL_MS,
   CONTINUITY_MAX_AGE_MS,
   CONVERSATIONS_KEY,
   conversationsOf,
@@ -39,7 +39,7 @@ test('a new session id in the same process sends the id it continues, then stops
   const checks: Check[] = []
   connector(on, checks)
   await $.session.start({ cwd: '/Users/j/crm', surface: 'desktop', isInteractive: true })
-  await clock.advance(6_000 + 15_000)
+  await clock.advance(6_000 + POLL_MS)
   expect(checks.length).toBeGreaterThanOrEqual(1)
   for (const c of checks) {
     expect(c['sessionId']).toBe('conv-old')
@@ -48,12 +48,12 @@ test('a new session id in the same process sends the id it continues, then stops
   // The conversation goes on under a new id (a resume): no session.start.
   id = 'conv-new'
   const before = checks.length
-  await clock.advance(15_000)
+  await clock.advance(POLL_MS)
   const moved = checks.slice(before)
   expect(moved[0]?.['sessionId']).toBe('conv-new')
   expect(moved[0]?.['previousSessionId']).toBe('conv-old')
   // Connected again (same code): later checks carry only the new id.
-  await clock.advance(2 * 15_000)
+  await clock.advance(2 * POLL_MS)
   const later = checks.slice(before + 1)
   expect(later.length).toBeGreaterThanOrEqual(1)
   for (const c of later) {
@@ -101,7 +101,7 @@ test('a conversation resumed under a new id names the id its own transcript cont
   expect(checks[0]?.['sessionId']).toBe('conv-restarted')
   expect(checks[0]?.['previousSessionId']).toBe('conv-old')
   // Connected under the new id: the store names the conversation by id.
-  await clock.advance(15_000)
+  await clock.advance(POLL_MS)
   const stored = conversationsOf(store[CONVERSATIONS_KEY])
   expect(Object.keys(stored).sort()).toEqual(['conv-old', 'conv-restarted'])
 })
@@ -121,7 +121,7 @@ test('two conversations in one folder: a restart never hands one the other\'s id
   connector(on, checks)
   await $.classic.SessionStart({ source: 'resume', transcript_path: '/t/crm.jsonl' } as never)
   await $.session.start({ cwd: '/Users/j/ops', surface: 'desktop', isInteractive: true })
-  await clock.advance(6_000 + 2 * 15_000)
+  await clock.advance(6_000 + 2 * POLL_MS)
   expect(checks.length).toBeGreaterThanOrEqual(2)
   for (const c of checks) {
     expect(c['sessionId']).toBe('crm')
@@ -139,7 +139,7 @@ test('a resumed conversation under a new id whose transcript names no connected 
   connector(on, checks)
   await $.classic.SessionStart({ source: 'resume', transcript_path: '/t/milo-2.jsonl' } as never)
   await $.session.start({ cwd: '/Users/j/ops', surface: 'desktop', isInteractive: true })
-  await clock.advance(6_000 + 15_000)
+  await clock.advance(6_000 + POLL_MS)
   for (const c of checks) expect(c['previousSessionId']).toBeUndefined()
 })
 
@@ -153,7 +153,7 @@ test('a fork is a new conversation: nothing carried over', async ($, on) => {
   connector(on, checks)
   await $.classic.SessionStart({ source: 'fork', transcript_path: '/t/conv-fork.jsonl' } as never)
   await $.session.start({ cwd: '/Users/j/crm', surface: 'desktop', isInteractive: true })
-  await clock.advance(6_000 + 15_000)
+  await clock.advance(6_000 + POLL_MS)
   for (const c of checks) expect(c['previousSessionId']).toBeUndefined()
 })
 
@@ -164,7 +164,7 @@ test('a new conversation (not a resume) never claims a stored id', async ($, on)
   const checks: Check[] = []
   connector(on, checks)
   await $.session.start({ cwd: '/Users/j/crm', surface: 'desktop', isInteractive: true })
-  await clock.advance(6_000 + 15_000)
+  await clock.advance(6_000 + POLL_MS)
   expect(checks.length).toBeGreaterThanOrEqual(1)
   for (const c of checks) expect(c['previousSessionId']).toBeUndefined()
 })
@@ -178,7 +178,7 @@ test('0.3.0\'s per-folder ids are cleared once connected', async ($, on) => {
   const checks: Check[] = []
   connector(on, checks)
   await $.session.start({ cwd: '/Users/j/crm', surface: 'desktop', isInteractive: true })
-  await clock.advance(6_000 + 15_000)
+  await clock.advance(6_000 + POLL_MS)
   expect(store[LEGACY_CONTINUITY_KEY]).toEqual({})
   expect(Object.keys(conversationsOf(store[CONVERSATIONS_KEY]))).toEqual(['conv-x'])
 })
@@ -190,7 +190,7 @@ test('each copy of the plugin names itself, to a Dashera that takes it', async (
   const checks: Check[] = []
   connector(on, checks, `${DESC} Each copy of the plugin also sends its own instance id.`)
   await $.session.start({ cwd: '/Users/j/crm', surface: 'desktop', isInteractive: true })
-  await clock.advance(6_000 + 2 * 15_000)
+  await clock.advance(6_000 + 2 * POLL_MS)
   expect(checks.length).toBeGreaterThanOrEqual(2)
   const ids = new Set(checks.map(c => c['instance']))
   expect(ids.size).toBe(1)
@@ -205,7 +205,7 @@ test('an older Dashera without instance never gets it', async ($, on) => {
   const checks: Check[] = []
   connector(on, checks)
   await $.session.start({ cwd: '/Users/j/crm', surface: 'desktop', isInteractive: true })
-  await clock.advance(6_000 + 15_000)
+  await clock.advance(6_000 + POLL_MS)
   expect(checks.length).toBeGreaterThanOrEqual(1)
   for (const c of checks) expect(c['instance']).toBeUndefined()
 })
@@ -219,11 +219,11 @@ test('a /clear starts a new conversation: nothing carried over', async ($, on) =
   connector(on, checks)
   on('session.end', (_, e) => ({ sessionId: (e as { sessionId: string }).sessionId }))
   await $.session.start({ cwd: '/Users/j/crm', surface: 'desktop', isInteractive: true })
-  await clock.advance(6_000 + 15_000)
+  await clock.advance(6_000 + POLL_MS)
   await $.session.end({ reason: 'clear', sessionId: 'conv-a' } as never)
   id = 'conv-b'
   const before = checks.length
-  await clock.advance(2 * 15_000)
+  await clock.advance(2 * POLL_MS)
   const after = checks.slice(before)
   expect(after[0]?.['sessionId']).toBe('conv-b')
   for (const c of after) expect(c['previousSessionId']).toBeUndefined()
@@ -237,9 +237,9 @@ test('an older Dashera whose tool list lacks previousSessionId never gets it', a
   const checks: Check[] = []
   connector(on, checks, 'Yes or no: anything new in Dashera.')
   await $.session.start({ cwd: '/Users/j/crm', surface: 'desktop', isInteractive: true })
-  await clock.advance(6_000 + 15_000)
+  await clock.advance(6_000 + POLL_MS)
   id = 'o-2'
-  await clock.advance(2 * 15_000)
+  await clock.advance(2 * POLL_MS)
   expect(checks.at(-1)?.['sessionId']).toBe('o-2')
   for (const c of checks) expect(c['previousSessionId']).toBeUndefined()
   // The other details still go with every check.

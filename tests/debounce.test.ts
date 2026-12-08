@@ -1,7 +1,7 @@
 import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
-import { MIN_GAP_MS, WAKE_DEBOUNCE_MS, wakePrompt } from '../hooks/register'
+import { POLL_MS, MIN_GAP_MS, WAKE_DEBOUNCE_MS, wakePrompt } from '../hooks/register'
 
 // 0.3.2 (11 Nov 2026): one wake-up per burst. The first new addressed item
 // starts a 20-second wait; everything in it gets one wake-up. Since 0.3.4 the
@@ -45,8 +45,8 @@ test('waits about 20 seconds after the first item', () => {
 
 test('a burst of 4 items within 20 s gives one wake-up', async ($, on) => {
   const { clock, state, prompts } = await live($, on)
-  // Four posts, each a new marker, 5 s apart (checks run every 15 s, so
-  // several land between two checks and several on their own).
+  // Four posts, each a new marker, 5 s apart (checks run every 30 s since
+  // 0.3.10, so they all land between two checks).
   for (const [i, m] of ['p1', 'p2', 'p3', 'p4'].entries()) {
     state.answer = { pending: true, marker: m, ...EXAMPLE }
     await clock.advance(5_000)
@@ -63,10 +63,10 @@ test('a burst of 4 items within 20 s gives one wake-up', async ($, on) => {
 test('items 30 s apart give two wake-ups', async ($, on) => {
   const { clock, state, prompts } = await live($, on)
   state.answer = { pending: true, marker: 'x1', ...EXAMPLE }
-  await clock.advance(30_000)
+  await clock.advance(POLL_MS + WAKE_DEBOUNCE_MS)
   expect(prompts).toHaveLength(1)
   state.answer = { pending: true, marker: 'x2', ...EXAMPLE }
-  await clock.advance(30_000)
+  await clock.advance(POLL_MS)
   // A second item gets a wake-up of its own, still never closer than the
   // minimum gap to the last one.
   await clock.advance(MIN_GAP_MS)
@@ -75,10 +75,10 @@ test('items 30 s apart give two wake-ups', async ($, on) => {
 
 test('one wake-up names every organization the burst touched, by id', async ($, on) => {
   const { clock, state, prompts } = await live($, on)
-  state.answer = { pending: true, marker: 'o1', ...EXAMPLE }
-  await clock.advance(15_000)
-  state.answer = { pending: true, marker: 'o2', organizations: ['Other Org'], organizationIds: [ORG_B] }
-  await clock.advance(30_000)
+  // Since 0.3.10 (30 s checks) items between two checks reach the plugin as
+  // one answer, naming every organization they touched.
+  state.answer = { pending: true, marker: 'o2', organizations: ['Example Org', 'Other Org'], organizationIds: [ORG_A, ORG_B] }
+  await clock.advance(POLL_MS + WAKE_DEBOUNCE_MS)
   expect(prompts).toEqual([
     `New activity in Dashera (organization ids ${ORG_A}, ${ORG_B}). Run check_in with brief: true in each, passing its id as organization.`,
   ])
@@ -115,7 +115,7 @@ test("the first wake's prompt has no session code; check_in and advance_cursor s
   }
   const { clock, state, prompts } = await live($, on)
   state.answer = { pending: true, marker: 'c1', ...EXAMPLE }
-  await clock.advance(40_000)
+  await clock.advance(POLL_MS + WAKE_DEBOUNCE_MS)
   // The very first wake-up is the short line, with no code in it.
   expect(prompts).toEqual([WAKE_A])
   expect(prompts[0]).not.toContain('S-B0057A')

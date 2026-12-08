@@ -379,7 +379,7 @@ test('a check that never answers gives up after 12 s, and the next one still run
   expect(prompts).toHaveLength(1)
 })
 
-test('checks every 15 seconds (5 Nov 2026; it was 30)', async ($, on) => {
+test('checks every 30 seconds (8 Dec 2026; 15 from 5 Nov, to halve the check-in load)', async ($, on) => {
   const clock = mock.clock(on)
   whereMocks(on)
   let calls = 0
@@ -394,7 +394,7 @@ test('checks every 15 seconds (5 Nov 2026; it was 30)', async ($, on) => {
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   await clock.advance(6_000)
   expect(calls).toBe(1)
-  await clock.advance(30_000)
+  await clock.advance(60_000)
   expect(calls).toBe(3)
 })
 

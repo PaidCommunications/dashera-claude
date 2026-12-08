@@ -1,7 +1,7 @@
 import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
-import { STUCK_NOTE, STUCK_TURN_MS, TURN_IDLE_MS, turnIsLive, wakePrompt } from '../hooks/register'
+import { POLL_MS, STUCK_NOTE, STUCK_TURN_MS, TURN_IDLE_MS, turnIsLive, wakePrompt } from '../hooks/register'
 
 // 0.3.8 (Wake test 3, 16 Nov 2026): after a clean app restart a task
 // notification was dequeued as a turn at 16:33:30Z, but the model ran only
@@ -105,7 +105,7 @@ test('turnStartedAt is not reported for a stale turn', async ($, on) => {
   await r.clock.advance(60_000)
   expect(typeof r.calls.at(-1)!.turnStartedAt).toBe('string')
   expect(r.calls.at(-1)!.turnStartedAt).not.toBe('none')
-  await r.clock.advance(TURN_IDLE_MS)
+  await r.clock.advance(TURN_IDLE_MS + 3 * POLL_MS)
   // Said once as over, then nothing.
   expect(r.calls.some(c => c.turnStartedAt === 'none')).toBe(true)
   const last = r.calls.slice(-3)
@@ -128,7 +128,7 @@ test('a wake-up queued behind a long command is marked delivered when its turn s
   queue = false
   await $.turn.complete(done('long-1'))
   await $.turn.start({ text: wakePrompt(), turnId: 'wake-1' })
-  await r.clock.advance(15_000)
+  await r.clock.advance(POLL_MS)
   expect(r.calls.filter(c => c.deliveredMarker === 'w4')).toHaveLength(1)
 })
 
@@ -142,6 +142,6 @@ test('past a stale turn, a submit that answers at once still waits for its own t
   await r.clock.advance(30_000)
   expect(r.calls.every(c => c.deliveredMarker === undefined)).toBe(true)
   await $.turn.start({ text: wakePrompt(), turnId: 'wake-2' })
-  await r.clock.advance(15_000)
+  await r.clock.advance(POLL_MS)
   expect(r.calls.filter(c => c.deliveredMarker === 'w5')).toHaveLength(1)
 })

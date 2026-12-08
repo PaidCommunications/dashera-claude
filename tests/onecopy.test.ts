@@ -1,7 +1,7 @@
 import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
-import {
+import { POLL_MS,
   BROKEN_STATUS,
   firstUp,
   LEASE_STALE_MS,
@@ -109,16 +109,16 @@ test('leaseStep and firstUp: the holder keeps it, a stale one is taken, together
   expect(leaseStep({ instance: 'o', startedAt: 2000, renewedAt: now }, me, now, true)).toBe('wait')
 })
 
-test('one copy alone holds the lease, renews it every tick, and checks every 15 s as before', async ($, on) => {
+test('one copy alone holds the lease, renews it every tick, and checks every POLL_MS (30 s since 0.3.10)', async ($, on) => {
   const r = await live($, on)
   await start($)
-  await r.clock.advance(6_000 + 60_000)
+  await r.clock.advance(6_000 + 4 * POLL_MS)
   expect(r.calls).toHaveLength(5)
   const held = r.lease.cell.value!
   expect(held.instance).toBe(r.calls[0]!.instance as string)
   expect(held.startedAt).toBe(r.startedAt)
   // Renewed on the last tick.
-  expect(r.clock.now() - held.renewedAt).toBeLessThan(15_000)
+  expect(r.clock.now() - held.renewedAt).toBeLessThan(POLL_MS)
   expect(r.statuses.some(s => s === OTHER_COPY_STATUS)).toBe(false)
 })
 
@@ -136,7 +136,7 @@ test('two copies in one session: only the one holding the lease ever calls wake_
   expect(r.lease.cell.value!.instance).toBe('other-copy')
 })
 
-test('the lease holder is gone: the other copy takes over once the lease is over 30 s old', async ($, on) => {
+test('the lease holder is gone: the other copy takes over once the lease is over LEASE_STALE_MS old', async ($, on) => {
   const r = await live($, on)
   r.lease.other.alive = true
   r.lease.other.lease = { instance: 'other-copy', startedAt: r.startedAt - 60_000, renewedAt: r.startedAt }
@@ -146,12 +146,12 @@ test('the lease holder is gone: the other copy takes over once the lease is over
   // The holder is killed: it renews no more.
   r.lease.other.alive = false
   const lastRenewed = r.lease.cell.value!.renewedAt
-  await r.clock.advance(60_000)
+  await r.clock.advance(LEASE_STALE_MS + POLL_MS)
   expect(r.calls.length).toBeGreaterThan(0)
   const tookOver = r.callAt[0]! - lastRenewed
-  // Over 30 s old, at the next 15-second read.
+  // Over LEASE_STALE_MS old, at the next read.
   expect(tookOver).toBeGreaterThan(LEASE_STALE_MS)
-  expect(tookOver).toBeLessThanOrEqual(LEASE_STALE_MS + 15_000)
+  expect(tookOver).toBeLessThanOrEqual(LEASE_STALE_MS + POLL_MS)
   expect(r.lease.cell.value!.instance).toBe(r.calls[0]!.instance as string)
 })
 
@@ -193,18 +193,18 @@ test('2 drops in a row: the copy gives up the lease and reports deliveryBroken',
   const me = r.calls[0]!.instance as string
   r.state.answer = { pending: true, marker: 'm1' }
   // First drop at the burst's end, the second 30 s later.
-  await r.clock.advance(60_000)
+  await r.clock.advance(POLL_MS + 60_000)
   expect(r.prompts.length).toBe(2)
   expect(r.statuses.some(s => s.includes('wake-up dropped'))).toBe(true)
   // The lease is given up at once.
   expect(r.lease.cell.value!.instance).toBe('')
   const broke = r.calls.length
   // While it hands over it checks nothing and says why.
-  await r.clock.advance(15_000)
+  await r.clock.advance(POLL_MS)
   expect(r.calls.length).toBe(broke)
   expect(r.statuses.at(-1)).toContain(BROKEN_STATUS)
-  // No other copy took it: after 30 s this one checks again and says it is broken.
-  await r.clock.advance(60_000)
+  // No other copy took it: after LEASE_STALE_MS this one checks again and says it is broken.
+  await r.clock.advance(LEASE_STALE_MS + POLL_MS)
   expect(r.calls.length).toBeGreaterThan(broke)
   const later = r.calls.slice(broke)
   expect(later.every(c => c.deliveryBroken === true)).toBe(true)
@@ -217,7 +217,7 @@ test('a copy that gave up the lease leaves it to another copy', async ($, on) =>
   await start($)
   await r.clock.advance(6_000)
   r.state.answer = { pending: true, marker: 'm1' }
-  await r.clock.advance(60_000)
+  await r.clock.advance(POLL_MS + 60_000)
   expect(r.lease.cell.value!.instance).toBe('')
   // Another copy comes up and takes it.
   r.lease.other.alive = true
@@ -243,11 +243,11 @@ test("a wake-up's result shows for 60 s and goes once as deliveryResult", async 
   await start($)
   await r.clock.advance(6_000)
   r.state.answer = { pending: true, marker: 'm1' }
-  await r.clock.advance(40_000)
+  await r.clock.advance(POLL_MS + 25_000)
   expect(r.prompts).toEqual([wakePrompt()])
   expect(r.statuses.some(s => s.includes('wake-up entered'))).toBe(true)
   r.state.answer = { pending: false, marker: null }
-  await r.clock.advance(15_000)
+  await r.clock.advance(POLL_MS)
   const sent = r.calls.filter(c => c.deliveryResult !== undefined)
   expect(sent).toHaveLength(1)
   expect(sent[0]!.deliveryResult).toBe('entered')
@@ -262,7 +262,7 @@ test("a wake-up's result shows for 60 s and goes once as deliveryResult", async 
 test('session.end cancels the interval and gives up the lease', async ($, on) => {
   const r = await live($, on)
   await start($)
-  await r.clock.advance(6_000 + 30_000)
+  await r.clock.advance(6_000 + 2 * POLL_MS)
   expect(r.calls).toHaveLength(3)
   await end($, 'prompt_input_exit')
   expect(r.lease.cell.value!.instance).toBe('')
@@ -275,7 +275,7 @@ test('a /clear goes on checking (no session.start follows it)', async ($, on) =>
   await start($)
   await r.clock.advance(6_000)
   await end($, 'clear')
-  await r.clock.advance(60_000)
+  await r.clock.advance(4 * POLL_MS)
   expect(r.calls.length).toBeGreaterThanOrEqual(5)
 })
 
@@ -286,6 +286,6 @@ test('session.start again in the same load starts no second interval', async ($,
   await start($)
   await r.clock.advance(10_000)
   const from = r.calls.length
-  await r.clock.advance(60_000)
+  await r.clock.advance(4 * POLL_MS)
   expect(r.calls.length - from).toBe(4)
 })

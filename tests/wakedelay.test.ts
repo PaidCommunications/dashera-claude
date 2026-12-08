@@ -1,7 +1,7 @@
 import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
-import { MIN_GAP_MS, STUCK_TURN_MS, WAKE_MAX_WAIT_MS, wakePrompt } from '../hooks/register'
+import { MIN_GAP_MS, POLL_MS, WAKE_DEBOUNCE_MS, STUCK_TURN_MS, WAKE_MAX_WAIT_MS, wakePrompt } from '../hooks/register'
 
 // 0.3.3 (12 Nov 2026): a mention that addressed a live session woke it 23
 // minutes late once and never another time (found 3h44m later). 0.3.2 marked
@@ -125,7 +125,7 @@ test('a burst of 10 items over 2 minutes plus a mention still wakes within 60 s'
   const { clock, state, prompts } = await live($, on)
   // An earlier wake-up, just handled.
   state.answer = { pending: true, marker: 'e0', organizations: ['Example Org'], organizationIds: [ORG] }
-  await clock.advance(40_000)
+  await clock.advance(POLL_MS + WAKE_DEBOUNCE_MS)
   expect(prompts).toHaveLength(1)
   // Ten more items, 12 s apart, the mention among the first: each check
   // sees a new marker, and the debounce never restarts.
