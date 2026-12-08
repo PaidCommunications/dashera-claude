@@ -655,8 +655,19 @@ export const WAIT_SECONDS = 50
 export const WAIT_TIMEOUT_MS = 65_000
 /** Held checks start at least this far apart (at most 12 a minute). */
 export const PUSH_MIN_GAP_MS = 5_000
-/** Whether this Dashera can hold a check (its tool list says waitSeconds). */
-export const takesWait = (t: { description: string }) => /waitSeconds/.test(t.description)
+/**
+ * Whether this Dashera can hold a check: its tool list says waitSeconds, or
+ * (0.3.13) it is a Dashera from 6 Dec on, whose list says contextTokens.
+ * Claude Code keeps the tool list it read when the connection opened, and
+ * live showed it doesn't re-read it on list_changed (8 Dec 2026): sessions
+ * opened before push shipped kept a description without waitSeconds and
+ * never held. Every Dashera that lists contextTokens now takes waitSeconds
+ * and knownMarker; one that can't hold answers at once without push: true,
+ * and the plugin checks every POLL_MS as before.
+ */
+export const takesWait = (t: { description: string }) => /waitSeconds|contextTokens/.test(t.description)
+/** Whether this Dashera takes knownMarker beside waitSeconds (same rule). */
+export const takesKnownMarker = (t: { description: string }) => /knownMarker|contextTokens/.test(t.description)
 export const takesDeliveryBroken = (t: { description: string }) => /deliveryBroken/.test(t.description)
 
 /** A lease nobody holds (written when a copy gives it up). */
@@ -1441,7 +1452,7 @@ export const register: Register = on => {
             ...(result ? { deliveryResult: result } : {}),
             ...(isBroken ? { deliveryBroken: true } : {}),
             ...(wait ? { waitSeconds: WAIT_SECONDS } : {}),
-            ...(wait && knownMarker && /knownMarker/.test(t.description) ? { knownMarker } : {}),
+            ...(wait && knownMarker && takesKnownMarker(t) ? { knownMarker } : {}),
           }
           holding = wait
           let reply = await askWithin(t.name, prev ? { ...base, previousSessionId: prev } : base).finally(() => {

@@ -1,7 +1,7 @@
 import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
-import { POLL_MS, PUSH_MIN_GAP_MS, WAIT_SECONDS, takesWait, wakePrompt } from '../hooks/register'
+import { POLL_MS, PUSH_MIN_GAP_MS, WAIT_SECONDS, takesKnownMarker, takesWait, wakePrompt } from '../hooks/register'
 import type { LiveCopyLease } from '../types'
 
 // 0.3.11 (8 Dec 2026, Julian: "Push not pull"): a Dashera whose wake_status
@@ -84,6 +84,15 @@ test('takesWait reads the tool description', () => {
   expect(takesWait({ description: PUSH })).toBe(true)
   expect(takesWait({ description: PLAIN })).toBe(false)
   expect(WAIT_SECONDS).toBeLessThan(100)
+})
+
+test('a tool list read before push shipped still holds when it lists contextTokens (0.3.13)', () => {
+  // Claude Code keeps the list it read at connect: a pre-push Dashera line.
+  const cached = 'Dashera wake. The plugin reads the fields it may send from this line: instance, previousSessionId, turnStartedAt, deliveredMarker, deliveryResult, deliveryBroken, activityAt, contextTokens.'
+  expect(takesWait({ description: cached })).toBe(true)
+  expect(takesKnownMarker({ description: cached })).toBe(true)
+  expect(takesKnownMarker({ description: PUSH })).toBe(true)
+  expect(takesKnownMarker({ description: PLAIN })).toBe(false)
 })
 
 test('an idle session holds one check at a time: about one call per held wait, not one per POLL_MS', async ($, on) => {
