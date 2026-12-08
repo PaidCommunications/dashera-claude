@@ -778,6 +778,9 @@ export const register: Register = on => {
   let holding = false
   // The last check was held by Dashera: the next goes at once.
   let pushed = false
+  // The pending marker this copy last saw: Dashera holds a check while it
+  // is still the newest (push, 0.3.12).
+  let knownMarker: string | null = null
   // When this tick started, so back-to-back held checks are never closer
   // than PUSH_MIN_GAP_MS, even from a Dashera that answers them at once.
   let tickAt = 0
@@ -1425,8 +1428,11 @@ export const register: Register = on => {
           const act = turn && activityValue && takesActivity(t) ? activityValue : null
           const result = sendWhere && resultValue && takesDeliveryResult(t) ? resultValue : null
           const isBroken = sendWhere && broken && takesDeliveryBroken(t)
-          // Push (0.3.11): an idle check, with nothing waiting to go, may be held.
-          const wait = sendWhere && !standingDown && !due && !burst && !turnLive(at) && takesWait(t)
+          // Push (0.3.11; every check from 0.3.12, turns too): once Dashera
+          // can hold a check, no check runs on a timer. A turn's report rides
+          // on each new held check; knownMarker lets Dashera hold while the
+          // item this copy already has is still pending.
+          const wait = sendWhere && !standingDown && takesWait(t)
           const base: Record<string, string | boolean | number> = {
             ...withInstance,
             ...(turn ? { turnStartedAt: turn } : {}),
@@ -1435,6 +1441,7 @@ export const register: Register = on => {
             ...(result ? { deliveryResult: result } : {}),
             ...(isBroken ? { deliveryBroken: true } : {}),
             ...(wait ? { waitSeconds: WAIT_SECONDS } : {}),
+            ...(wait && knownMarker && /knownMarker/.test(t.description) ? { knownMarker } : {}),
           }
           holding = wait
           let reply = await askWithin(t.name, prev ? { ...base, previousSessionId: prev } : base).finally(() => {
@@ -1461,6 +1468,7 @@ export const register: Register = on => {
           answer = reply.failed ? null : parse(reply.text)
           if (answer) {
             pushed = wait && answer.push === true
+            knownMarker = answer.pending === true && typeof answer.marker === 'string' ? answer.marker : null
             lastGood = t.name
             if (withDetails && sending) lastSentTitle = sending
             if (withDetails) reported = { turn, delivered, result }

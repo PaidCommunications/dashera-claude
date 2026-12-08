@@ -10,7 +10,7 @@ import type { LiveCopyLease } from '../types'
 // session holds one open call instead of checking every POLL_MS.
 
 const TOOL = 'mcp__dashera__wake_status'
-const PUSH = 'Dashera wake. Each copy sends instance. Pass waitSeconds to hold an idle check.'
+const PUSH = 'Dashera wake. Each copy sends instance and turnStartedAt. Pass waitSeconds to hold a check, and knownMarker.'
 const PLAIN = 'Dashera wake. Each copy sends instance.'
 type Args = Record<string, unknown>
 
@@ -145,4 +145,27 @@ test('a Dashera that says push but answers at once is asked at most 12 times a m
   await r.run(6_000 + 60_000)
   expect(r.calls.length).toBeGreaterThan(2)
   expect(r.calls.length).toBeLessThanOrEqual(60_000 / PUSH_MIN_GAP_MS + 2)
+})
+
+test('0.3.12: a running turn holds its checks too, and the turn report rides on each one', async ($, on) => {
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  const r = await live($, on)
+  await r.run(6_000)
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  const from = r.calls.length
+  await r.run(5 * 60_000)
+  const during = r.calls.slice(from)
+  // Held back to back: about one per WAIT_SECONDS, never one per POLL_MS.
+  expect(during.length).toBeLessThanOrEqual(Math.ceil((5 * 60_000) / (WAIT_SECONDS * 1000)) + 1)
+  expect(during.every(c => c.waitSeconds === WAIT_SECONDS)).toBe(true)
+  expect(during.some(c => typeof c.turnStartedAt === 'string')).toBe(true)
+})
+
+test('0.3.12: while its item is still pending, the check is held with knownMarker', async ($, on) => {
+  const r = await live($, on)
+  r.server.answer = { pending: true, marker: 'k1' }
+  await r.run(6_000 + 30_000)
+  const withKnown = r.calls.filter(c => c.knownMarker === 'k1')
+  expect(withKnown.length).toBeGreaterThan(0)
 })
