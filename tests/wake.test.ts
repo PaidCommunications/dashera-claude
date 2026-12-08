@@ -351,7 +351,7 @@ test('sends the call as written when an old tool list refuses the code', async (
   expect((r as { text?: string }).text).toBe('{"ok":true}')
 })
 
-test('a check that never answers gives up after 12 s, and the next one still runs', async ($, on) => {
+test('a check that never answers gives up (held: after 65 s), and the next one still runs', async ($, on) => {
   const clock = mock.clock(on)
   whereMocks(on)
   let calls = 0
@@ -373,8 +373,9 @@ test('a check that never answers gives up after 12 s, and the next one still run
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   await clock.advance(6_000)
   expect(prompts).toHaveLength(0)
-  await clock.advance(30_000)
-  await clock.advance(30_000)
+  // From 0.3.14 every check asks to be held, so a hung one is given up
+  // after WAIT_TIMEOUT_MS (65 s) instead of 12 s.
+  for (let i = 0; i < 5; i++) await clock.advance(30_000)
   expect(calls).toBeGreaterThan(1)
   expect(prompts).toHaveLength(1)
 })

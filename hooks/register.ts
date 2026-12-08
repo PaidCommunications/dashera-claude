@@ -656,18 +656,25 @@ export const WAIT_TIMEOUT_MS = 65_000
 /** Held checks start at least this far apart (at most 12 a minute). */
 export const PUSH_MIN_GAP_MS = 5_000
 /**
- * Whether this Dashera can hold a check: its tool list says waitSeconds, or
- * (0.3.13) it is a Dashera from 6 Dec on, whose list says contextTokens.
- * Claude Code keeps the tool list it read when the connection opened, and
- * live showed it doesn't re-read it on list_changed (8 Dec 2026): sessions
- * opened before push shipped kept a description without waitSeconds and
- * never held. Every Dashera that lists contextTokens now takes waitSeconds
- * and knownMarker; one that can't hold answers at once without push: true,
- * and the plugin checks every POLL_MS as before.
+ * Whether to ask this Dashera to hold a check (0.3.14): always, unless this
+ * connection refused waitSeconds. The tool description can't tell: Claude
+ * Code keeps the list it read when the connection opened and doesn't
+ * re-read it on list_changed, and some connections were given a short
+ * description that names no fields at all (8 Dec 2026: the Mac Studio's
+ * listed none, though its schema had contextTokens). A plugin can't see the
+ * input schema. A Dashera that can't hold answers at once without push:
+ * true, and the plugin checks every POLL_MS as before.
  */
-export const takesWait = (t: { description: string }) => /waitSeconds|contextTokens/.test(t.description)
-/** Whether this Dashera takes knownMarker beside waitSeconds (same rule). */
-export const takesKnownMarker = (t: { description: string }) => /knownMarker|contextTokens/.test(t.description)
+export const takesWait = (_t: { description: string }, refused = false) => !refused
+/** Whether a failed check refused waitSeconds or knownMarker itself (an app or server that doesn't know it). */
+export function refusedWait(r: { failed: boolean; text?: string }): boolean {
+  const t = r.text ?? ''
+  return (
+    r.failed &&
+    /\b(waitSeconds|knownMarker)\b/.test(t) &&
+    /(unexpected|unrecogni[sz]ed|unknown|additional|not allowed|invalid)/i.test(t)
+  )
+}
 export const takesDeliveryBroken = (t: { description: string }) => /deliveryBroken/.test(t.description)
 
 /** A lease nobody holds (written when a copy gives it up). */
@@ -787,6 +794,8 @@ export const register: Register = on => {
   let polling = false
   // A held check is open now (push, 0.3.11).
   let holding = false
+  // This connection refused waitSeconds (0.3.14): plain checks from then on.
+  let waitRefused = false
   // The last check was held by Dashera: the next goes at once.
   let pushed = false
   // The pending marker this copy last saw: Dashera holds a check while it
@@ -1443,7 +1452,7 @@ export const register: Register = on => {
           // can hold a check, no check runs on a timer. A turn's report rides
           // on each new held check; knownMarker lets Dashera hold while the
           // item this copy already has is still pending.
-          const wait = sendWhere && !standingDown && takesWait(t)
+          const wait = sendWhere && !standingDown && takesWait(t, waitRefused)
           const base: Record<string, string | boolean | number> = {
             ...withInstance,
             ...(turn ? { turnStartedAt: turn } : {}),
@@ -1452,13 +1461,23 @@ export const register: Register = on => {
             ...(result ? { deliveryResult: result } : {}),
             ...(isBroken ? { deliveryBroken: true } : {}),
             ...(wait ? { waitSeconds: WAIT_SECONDS } : {}),
-            ...(wait && knownMarker && takesKnownMarker(t) ? { knownMarker } : {}),
+            ...(wait && knownMarker ? { knownMarker } : {}),
           }
           holding = wait
           let reply = await askWithin(t.name, prev ? { ...base, previousSessionId: prev } : base).finally(() => {
             holding = false
           })
           if (reply === TIMED_OUT) return
+          // A connection that refuses waitSeconds (0.3.14): never send it
+          // there again, and ask this time without it.
+          if (wait && refusedWait(reply)) {
+            waitRefused = true
+            const { waitSeconds: _w, knownMarker: _k, ...plain } = base
+            void _w
+            void _k
+            reply = await askWithin(t.name, prev ? { ...plain, previousSessionId: prev } : plain)
+            if (reply === TIMED_OUT) return
+          }
           if (prev && (reply.failed || !parse(reply.text))) {
             reply = await askWithin(t.name, base)
             if (reply === TIMED_OUT) return

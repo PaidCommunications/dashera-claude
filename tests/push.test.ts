@@ -1,7 +1,7 @@
 import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
-import { POLL_MS, PUSH_MIN_GAP_MS, WAIT_SECONDS, takesKnownMarker, takesWait, wakePrompt } from '../hooks/register'
+import { POLL_MS, PUSH_MIN_GAP_MS, WAIT_SECONDS, refusedWait, takesWait, wakePrompt } from '../hooks/register'
 import type { LiveCopyLease } from '../types'
 
 // 0.3.11 (8 Dec 2026, Julian: "Push not pull"): a Dashera whose wake_status
@@ -14,7 +14,7 @@ const PUSH = 'Dashera wake. Each copy sends instance and turnStartedAt. Pass wai
 const PLAIN = 'Dashera wake. Each copy sends instance.'
 type Args = Record<string, unknown>
 
-async function live($: Engine, on: On, opts: { description?: string; holds?: boolean; instant?: boolean } = {}) {
+async function live($: Engine, on: On, opts: { description?: string; holds?: boolean; instant?: boolean; refusesWait?: boolean } = {}) {
   const clock = mock.clock(on)
   const lease = { value: undefined as LiveCopyLease | undefined, version: 0, writes: 0 }
   on('state.get', () => ({ value: { value: lease.value, version: lease.version } }))
@@ -53,6 +53,10 @@ async function live($: Engine, on: On, opts: { description?: string; holds?: boo
     const args = { ...(e as unknown as Args) }
     calls.push(args)
     callAt.push(clock.now())
+    if (opts.refusesWait && args.waitSeconds !== undefined) {
+      const text = 'InputValidationError: An unexpected parameter `waitSeconds` was provided'
+      return { result: [{ type: 'text', text }], text, isError: true }
+    }
     let held = false
     const wait = typeof args.waitSeconds === 'number' ? args.waitSeconds : 0
     if (opts.holds !== false && wait > 0 && server.answer.pending !== true) {
@@ -80,19 +84,20 @@ async function live($: Engine, on: On, opts: { description?: string; holds?: boo
   return { clock, run, lease, server, calls, callAt, prompts }
 }
 
-test('takesWait reads the tool description', () => {
+test('every Dashera is asked to hold, whatever its cached description says (0.3.14)', () => {
   expect(takesWait({ description: PUSH })).toBe(true)
-  expect(takesWait({ description: PLAIN })).toBe(false)
+  expect(takesWait({ description: PLAIN })).toBe(true)
+  // The Mac Studio's cached description named no fields at all (8 Dec 2026).
+  expect(takesWait({ description: 'Yes or no: is anything new addressed to you in Dashera?' })).toBe(true)
+  expect(takesWait({ description: PUSH }, true)).toBe(false)
   expect(WAIT_SECONDS).toBeLessThan(100)
 })
 
-test('a tool list read before push shipped still holds when it lists contextTokens (0.3.13)', () => {
-  // Claude Code keeps the list it read at connect: a pre-push Dashera line.
-  const cached = 'Dashera wake. The plugin reads the fields it may send from this line: instance, previousSessionId, turnStartedAt, deliveredMarker, deliveryResult, deliveryBroken, activityAt, contextTokens.'
-  expect(takesWait({ description: cached })).toBe(true)
-  expect(takesKnownMarker({ description: cached })).toBe(true)
-  expect(takesKnownMarker({ description: PUSH })).toBe(true)
-  expect(takesKnownMarker({ description: PLAIN })).toBe(false)
+test('refusedWait reads a refusal of waitSeconds or knownMarker, nothing else', () => {
+  expect(refusedWait({ failed: true, text: 'InputValidationError: An unexpected parameter `waitSeconds` was provided' })).toBe(true)
+  expect(refusedWait({ failed: true, text: 'unknown_argument: knownMarker' })).toBe(true)
+  expect(refusedWait({ failed: true, text: 'timed out' })).toBe(false)
+  expect(refusedWait({ failed: false, text: 'unexpected waitSeconds' })).toBe(false)
 })
 
 test('an idle session holds one check at a time: about one call per held wait, not one per POLL_MS', async ($, on) => {
@@ -142,11 +147,15 @@ test('a Dashera that does not hold (no push in the answer) is checked every POLL
   expect(r.calls.length).toBeLessThanOrEqual(12)
 })
 
-test('a Dashera without waitSeconds never gets it', async ($, on) => {
-  const r = await live($, on, { description: PLAIN })
+test('a connection that refuses waitSeconds stops sending it and is checked every POLL_MS', async ($, on) => {
+  const r = await live($, on, { refusesWait: true })
   await r.run(6_000 + 4 * POLL_MS)
-  expect(r.calls.length).toBe(5)
-  expect(r.calls.every(c => c.waitSeconds === undefined)).toBe(true)
+  // The first check is refused and asked again plainly; then plain checks.
+  expect(r.calls[0]!.waitSeconds).toBe(WAIT_SECONDS)
+  expect(r.calls[1]!.waitSeconds).toBeUndefined()
+  expect(r.calls.slice(1).every(c => c.waitSeconds === undefined && c.knownMarker === undefined)).toBe(true)
+  expect(r.calls.length).toBeGreaterThanOrEqual(5)
+  expect(r.calls.length).toBeLessThanOrEqual(7)
 })
 
 test('a Dashera that says push but answers at once is asked at most 12 times a minute', async ($, on) => {
