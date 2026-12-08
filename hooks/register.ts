@@ -640,6 +640,23 @@ export const DROPS_BROKEN = 2
 export type DeliveryResult = 'entered' | 'dropped' | 'queued'
 /** Whether this Dashera takes the delivery report (0.3.8; its tool list says so). */
 export const takesDeliveryResult = (t: { description: string }) => /deliveryResult/.test(t.description)
+// ---- Push, not pull (0.3.11, 8 Dec 2026) ----
+// A Dashera whose wake_status takes waitSeconds holds an idle check open
+// until something for this agent changes (or the wait runs out) and says
+// push: true; the plugin then asks again at once. So an idle session holds
+// one open call instead of checking every POLL_MS, and a wake-up comes the
+// moment its item lands. A Dashera that answers without holding (no push)
+// is checked every POLL_MS as before; that is also the backoff after a
+// failed call. While a turn runs the checks stay plain, so the turn report
+// goes as before.
+/** How long Dashera may hold an idle check (under the edge's 100 s cut). */
+export const WAIT_SECONDS = 50
+/** A held check that never answers is given up after this long. */
+export const WAIT_TIMEOUT_MS = 65_000
+/** Held checks start at least this far apart (at most 12 a minute). */
+export const PUSH_MIN_GAP_MS = 5_000
+/** Whether this Dashera can hold a check (its tool list says waitSeconds). */
+export const takesWait = (t: { description: string }) => /waitSeconds/.test(t.description)
 export const takesDeliveryBroken = (t: { description: string }) => /deliveryBroken/.test(t.description)
 
 /** A lease nobody holds (written when a copy gives it up). */
@@ -724,6 +741,9 @@ type Answer = {
   // Another copy of the plugin checks for this conversation and is the one
   // woken (0.3.5): this copy stops its checks.
   standDown?: boolean
+  // True when Dashera held this call until something changed or the wait
+  // ran out (push, 0.3.11): the next check goes again at once.
+  push?: boolean
 }
 
 /** The status line for an ended session (0.2.15). */
@@ -754,6 +774,15 @@ export const register: Register = on => {
   let lastMarker: string | null = null
   let lastWakeAt = Number.NEGATIVE_INFINITY
   let polling = false
+  // A held check is open now (push, 0.3.11).
+  let holding = false
+  // The last check was held by Dashera: the next goes at once.
+  let pushed = false
+  // When this tick started, so back-to-back held checks are never closer
+  // than PUSH_MIN_GAP_MS, even from a Dashera that answers them at once.
+  let tickAt = 0
+  // The next held check, once scheduled: one chain of held checks at a time.
+  let nextHeld: Timer | null = null
   let lastGood: string | undefined
   let askedForRule = false
   // Debounce (0.3.2): a burst under way, its newest marker, the
@@ -1236,6 +1265,7 @@ export const register: Register = on => {
       for (const t of timers) t.cancel()
       timers.clear()
       checkSoon = null
+      nextHeld = null
       due = null
       if (!release) return
       const held = await within($.state.get(LEASE), 2000)
@@ -1254,8 +1284,10 @@ export const register: Register = on => {
       // them again every 5 minutes.
       if (!sendWhere && Date.now() - whereDroppedAt > 5 * 60_000) sendWhere = true
       polling = true
+      pushed = false
       try {
         const at = await $.clock.now()
+        tickAt = at
         // One live copy (0.3.8): no check while another copy holds the lease.
         if (!(await leaseTurn(at))) {
           say(broken ? BROKEN_STATUS : OTHER_COPY_STATUS)
@@ -1364,8 +1396,8 @@ export const register: Register = on => {
         // session showed as not live (HG, 2 Nov 2026). Give up after 12 s,
         // inside one tick; the next tick asks again.
         const TIMED_OUT: Reply = { text: 'timed out', failed: true }
-        const askWithin = async (name: string, extra: Record<string, string | boolean>) =>
-          (await within(ask(name, extra), 12_000)) ?? TIMED_OUT
+        const askWithin = async (name: string, extra: Record<string, string | boolean | number>) =>
+          (await within(ask(name, extra as Record<string, string | boolean>), 'waitSeconds' in extra ? WAIT_TIMEOUT_MS : 12_000)) ?? TIMED_OUT
         let answer: Answer | null = null
         let refused: Reply | undefined
         // The conversation's title goes with the details, when it changed.
@@ -1393,15 +1425,21 @@ export const register: Register = on => {
           const act = turn && activityValue && takesActivity(t) ? activityValue : null
           const result = sendWhere && resultValue && takesDeliveryResult(t) ? resultValue : null
           const isBroken = sendWhere && broken && takesDeliveryBroken(t)
-          const base: Record<string, string | boolean> = {
+          // Push (0.3.11): an idle check, with nothing waiting to go, may be held.
+          const wait = sendWhere && !standingDown && !due && !burst && !turnLive(at) && takesWait(t)
+          const base: Record<string, string | boolean | number> = {
             ...withInstance,
             ...(turn ? { turnStartedAt: turn } : {}),
             ...(act ? { activity: act.label, activityAt: new Date(act.at).toISOString() } : {}),
             ...(delivered ? { deliveredMarker: delivered } : {}),
             ...(result ? { deliveryResult: result } : {}),
             ...(isBroken ? { deliveryBroken: true } : {}),
+            ...(wait ? { waitSeconds: WAIT_SECONDS } : {}),
           }
-          let reply = await askWithin(t.name, prev ? { ...base, previousSessionId: prev } : base)
+          holding = wait
+          let reply = await askWithin(t.name, prev ? { ...base, previousSessionId: prev } : base).finally(() => {
+            holding = false
+          })
           if (reply === TIMED_OUT) return
           if (prev && (reply.failed || !parse(reply.text))) {
             reply = await askWithin(t.name, base)
@@ -1422,6 +1460,7 @@ export const register: Register = on => {
           }
           answer = reply.failed ? null : parse(reply.text)
           if (answer) {
+            pushed = wait && answer.push === true
             lastGood = t.name
             if (withDetails && sending) lastSentTitle = sending
             if (withDetails) reported = { turn, delivered, result }
@@ -1575,14 +1614,36 @@ export const register: Register = on => {
         // The connector may be reconnecting; the next tick tries again.
       } finally {
         polling = false
+        // Push (0.3.11): Dashera held that check, so hold the next one now.
+        if (pushed && interval && !endedPause) {
+          const gap = PUSH_MIN_GAP_MS - ((await $.clock.now()) - tickAt)
+          nextHeld?.cancel()
+          nextHeld = after(Math.max(1_000, gap), () => {
+            nextHeld = null
+            void tick()
+          })
+        }
+      }
+    }
+    // While a held check is open the lease is still renewed every POLL_MS,
+    // with no call to Dashera, so no other copy takes it over meanwhile.
+    let renewing = false
+    const renewWhileHolding = async () => {
+      if (renewing) return
+      renewing = true
+      try {
+        await leaseTurn(await $.clock.now())
+      } finally {
+        renewing = false
       }
     }
     // The checks: every POLL_MS, the first after 5 s. A turn ended: check a
-    // second later, so a held wake-up goes at once.
-    interval = $.clock.every(POLL_MS, () => void tick())
+    // second later, so a held wake-up goes at once (while a check is held,
+    // the wake-up that waited for the turn goes then, without a check).
+    interval = $.clock.every(POLL_MS, () => void (holding || nextHeld ? renewWhileHolding() : tick()))
     after(5_000, () => void tick())
     checkSoon = () => {
-      if (interval) after(1_000, () => void tick())
+      if (interval) after(1_000, () => void (holding ? deliver() : tick()))
     }
     return started
   })
