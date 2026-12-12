@@ -664,9 +664,9 @@ export const LEASE_FRESH_MS = POLL_MS
 export const LEASE_STALE_MS = 2 * POLL_MS
 /** What a copy that waits for the lease shows. */
 export const OTHER_COPY_STATUS = 'Live on Dashera: another copy is active'
-/** What a copy shows once a newer copy runs in this conversation (0.3.15). */
-export const RETIRED_STATUS =
-  'Live on Dashera: stopped for good (a newer copy of the plugin runs in this conversation; remove this one)'
+/** What a copy shows while a newer copy holds the conversation (0.3.16). */
+export const NEWER_COPY_STATUS =
+  'Live on Dashera: a newer copy of the plugin is active (remove this one)'
 /** What a copy whose prompts don't enter shows while it waits. */
 export const BROKEN_STATUS = 'Live on Dashera: prompts from this copy are not entering (handing over)'
 /** How long a prompt's submit result stays on the status line. */
@@ -734,16 +734,18 @@ export function leaseStep(
   me: { instance: string; startedAt: number; version?: string },
   now: number,
   broken = false,
-): 'hold' | 'take' | 'wait' | 'retire' {
+): 'hold' | 'take' | 'wait' {
   if (!lease || !lease.instance) return 'take'
   if (lease.instance === me.instance) return 'hold'
   // The newest version keeps the conversation (0.3.15): a newer copy takes
-  // a fresh lease from an older one (one before 0.3.15 writes no version),
-  // and a copy that finds a newer one holding it stops for good.
+  // a fresh lease from an older one (one before 0.3.15 writes no version).
+  // A copy that finds a newer one holding it waits while that lease is
+  // fresh and takes it once it is stale (0.3.16), so wakes never stop if
+  // the newer copy breaks or goes.
   if (me.version) {
     const v = compareVersions(me.version, lease.version)
     if (v > 0 && !broken) return 'take'
-    if (v < 0 && now - lease.renewedAt <= LEASE_STALE_MS) return 'retire'
+    if (v < 0) return now - lease.renewedAt <= LEASE_STALE_MS ? 'wait' : 'take'
   }
   if (now - lease.renewedAt > LEASE_STALE_MS) return 'take'
   const together = Math.abs(lease.startedAt - me.startedAt) < LEASE_FRESH_MS
@@ -892,9 +894,9 @@ export const register: Register = on => {
   // Its kind goes in front once its folder is known (0.3.15).
   let instance = newInstanceId()
   let kindSet = false
-  // A newer copy runs in this conversation (0.3.15): this one never checks
-  // or takes the lease again, in this load.
-  let retired = false
+  // A newer copy holds the lease right now (0.3.16): this one waits and
+  // says so; it takes the lease again if that copy's lease goes stale.
+  let newerHolds = false
   // One live copy per conversation (0.3.8): when this copy came up; this
   // load's interval and timers, ended at session.end; and the delivery
   // report: the latest prompt's result until a check carries it, drops in a
@@ -1089,7 +1091,6 @@ export const register: Register = on => {
     // Another start in this load (0.3.8): the interval already runs; never a
     // second one beside it.
     if (interval) return started
-    if (retired) return started
     startedAt = await $.clock.now()
     if (!kindSet) {
       kindSet = true
@@ -1338,10 +1339,7 @@ export const register: Register = on => {
       const held = await within($.state.get(LEASE), 2000)
       if (!held) return true
       const step = leaseStep(held.value, { instance, startedAt, version: PLUGIN_VERSION }, now, broken)
-      if (step === 'retire') {
-        retired = true
-        return false
-      }
+      newerHolds = step === 'wait' && compareVersions(PLUGIN_VERSION, held.value?.version) < 0
       if (step === 'wait') return false
       const w = await writeLease({ instance, startedAt, renewedAt: now, version: PLUGIN_VERSION }, held.version)
       // Another copy wrote first: the next tick reads what stands.
@@ -1378,15 +1376,7 @@ export const register: Register = on => {
         tickAt = at
         // One live copy (0.3.8): no check while another copy holds the lease.
         if (!(await leaseTurn(at))) {
-          // A newer copy holds the conversation: stop for good, say so once.
-          if (retired) {
-            say(RETIRED_STATUS)
-            stillPending = false
-            due = null
-            void endChecks?.(false)
-            return
-          }
-          say(broken ? BROKEN_STATUS : OTHER_COPY_STATUS)
+          say(broken ? BROKEN_STATUS : newerHolds ? NEWER_COPY_STATUS : OTHER_COPY_STATUS)
           stillPending = false
           due = null
           return
