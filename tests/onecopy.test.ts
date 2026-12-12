@@ -5,7 +5,7 @@ import { POLL_MS,
   BROKEN_STATUS,
   compareVersions,
   copyKindPrefix,
-  RETIRED_STATUS,
+  NEWER_COPY_STATUS,
   firstUp,
   LEASE_STALE_MS,
   leaseStep,
@@ -315,14 +315,18 @@ test('compareVersions: part by part, a missing version oldest', () => {
   expect(compareVersions(undefined, '0.3.1')).toBe(-1)
 })
 
-test('leaseStep with versions: take from an older copy, retire before a newer one', () => {
+test('leaseStep with versions: take from an older copy, wait on a fresh newer one', () => {
   const now = 100_000
   const me = { instance: 'm', startedAt: 60_000, version: '0.3.15' }
   // A fresh lease held by a copy before 0.3.15 (no version): take it.
   expect(leaseStep({ instance: 'o', startedAt: 0, renewedAt: now - 1000 }, me, now)).toBe('take')
   expect(leaseStep({ instance: 'o', startedAt: 0, renewedAt: now - 1000, version: '0.3.14' }, me, now)).toBe('take')
-  // A newer copy holds it: stop for good.
-  expect(leaseStep({ instance: 'o', startedAt: 0, renewedAt: now - 1000, version: '0.3.16' }, me, now)).toBe('retire')
+  // A newer copy holds it, fresh: wait (0.3.16), never stop for good.
+  expect(leaseStep({ instance: 'o', startedAt: 0, renewedAt: now - 1000, version: '0.3.16' }, me, now)).toBe('wait')
+  // ...even when this copy came up first, together with it.
+  expect(leaseStep({ instance: 'z', startedAt: 60_000, renewedAt: now - 1000, version: '0.3.16' }, { ...me, instance: 'a' }, now)).toBe('wait')
+  // A newer copy that released it: take.
+  expect(leaseStep({ instance: '', startedAt: 0, renewedAt: 0 }, me, now)).toBe('take')
   // A newer copy's lease gone stale: taken as before.
   expect(leaseStep({ instance: 'o', startedAt: 0, renewedAt: now - LEASE_STALE_MS - 1, version: '0.3.16' }, me, now)).toBe('take')
   // Same version: the 0.3.8 rules.
@@ -343,7 +347,7 @@ test('an older copy holds the lease: this newer copy takes it and checks', async
   expect(r.lease.cell.value!.version).toBe(PLUGIN_VERSION)
 })
 
-test('a newer copy holds the lease: this copy stops for good, even after the newer one goes', async ($, on) => {
+test('a newer copy holds the lease: this copy waits, then takes over once that lease goes stale', async ($, on) => {
   const r = await live($, on)
   r.lease.other.alive = true
   r.lease.other.lease = { instance: 'new-copy', startedAt: r.startedAt - 60_000, renewedAt: r.startedAt, version: '99.0.0' }
@@ -351,11 +355,12 @@ test('a newer copy holds the lease: this copy stops for good, even after the new
   r.state.answer = { pending: true, marker: 'm1' }
   await r.clock.advance(2 * 60_000)
   expect(r.calls).toHaveLength(0)
-  expect(r.statuses.at(-1)).toBe(RETIRED_STATUS)
-  // The newer copy goes away: this one still never takes the lease.
+  expect(r.statuses.at(-1)).toBe(NEWER_COPY_STATUS)
+  // The newer copy breaks or goes: its lease goes stale and this one checks,
+  // so wakes never stop.
   r.lease.other.alive = false
   await r.clock.advance(10 * 60_000)
-  expect(r.calls).toHaveLength(0)
-  expect(r.prompts).toHaveLength(0)
-  expect(r.lease.cell.value!.instance).toBe('new-copy')
+  expect(r.calls.length).toBeGreaterThan(0)
+  expect(r.lease.cell.value!.instance).not.toBe('new-copy')
+  expect(r.lease.cell.value!.version).toBe(PLUGIN_VERSION)
 })
