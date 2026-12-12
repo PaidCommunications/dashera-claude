@@ -3,6 +3,9 @@ import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
 import { POLL_MS,
   BROKEN_STATUS,
+  compareVersions,
+  copyKindPrefix,
+  RETIRED_STATUS,
   firstUp,
   LEASE_STALE_MS,
   leaseStep,
@@ -11,6 +14,7 @@ import { POLL_MS,
   wakePrompt,
 } from '../hooks/register'
 import type { LiveCopyLease } from '../types'
+import { PLUGIN_VERSION } from '../hooks/version'
 
 // 0.3.8 (16 Nov 2026): one live copy per conversation. A conversation had
 // two copies of the plugin checking in from one process, and the copy
@@ -126,7 +130,7 @@ test('two copies in one session: only the one holding the lease ever calls wake_
   const r = await live($, on)
   // The other copy came up a minute earlier and holds the lease.
   r.lease.other.alive = true
-  r.lease.other.lease = { instance: 'other-copy', startedAt: r.startedAt - 60_000, renewedAt: r.startedAt }
+  r.lease.other.lease = { instance: 'other-copy', startedAt: r.startedAt - 60_000, renewedAt: r.startedAt, version: PLUGIN_VERSION }
   await start($)
   r.state.answer = { pending: true, marker: 'm1' }
   await r.clock.advance(10 * 60_000)
@@ -139,7 +143,7 @@ test('two copies in one session: only the one holding the lease ever calls wake_
 test('the lease holder is gone: the other copy takes over once the lease is over LEASE_STALE_MS old', async ($, on) => {
   const r = await live($, on)
   r.lease.other.alive = true
-  r.lease.other.lease = { instance: 'other-copy', startedAt: r.startedAt - 60_000, renewedAt: r.startedAt }
+  r.lease.other.lease = { instance: 'other-copy', startedAt: r.startedAt - 60_000, renewedAt: r.startedAt, version: PLUGIN_VERSION }
   await start($)
   await r.clock.advance(2 * 60_000)
   expect(r.calls).toHaveLength(0)
@@ -159,7 +163,7 @@ test('tie-break when both come up together: the earlier startedAt wins', async (
   const r = await live($, on)
   r.lease.other.alive = true
   // The other copy came up 2 s after this one and wrote the lease first.
-  r.lease.other.lease = { instance: 'other-copy', startedAt: r.startedAt + 2000, renewedAt: r.startedAt }
+  r.lease.other.lease = { instance: 'other-copy', startedAt: r.startedAt + 2000, renewedAt: r.startedAt, version: PLUGIN_VERSION }
   await start($)
   await r.clock.advance(6_000)
   expect(r.calls).toHaveLength(1)
@@ -169,7 +173,7 @@ test('tie-break when both come up together: the earlier startedAt wins', async (
 test('tie-break: a copy that came up 2 s earlier keeps the lease', async ($, on) => {
   const r = await live($, on)
   r.lease.other.alive = true
-  r.lease.other.lease = { instance: 'other-copy', startedAt: r.startedAt - 2000, renewedAt: r.startedAt }
+  r.lease.other.lease = { instance: 'other-copy', startedAt: r.startedAt - 2000, renewedAt: r.startedAt, version: PLUGIN_VERSION }
   await start($)
   await r.clock.advance(60_000)
   expect(r.calls).toHaveLength(0)
@@ -179,7 +183,7 @@ for (const [other, wins] of [['0', false], ['zzzzzzzzzzzzzzzz', true]] as const)
   test(`tie-break at the same startedAt: the lower instance id wins (other copy "${other.slice(0, 4)}")`, async ($, on) => {
     const r = await live($, on)
     r.lease.other.alive = true
-    r.lease.other.lease = { instance: other, startedAt: r.startedAt, renewedAt: r.startedAt }
+    r.lease.other.lease = { instance: other, startedAt: r.startedAt, renewedAt: r.startedAt, version: PLUGIN_VERSION }
     await start($)
     await r.clock.advance(60_000)
     expect(r.calls.length > 0).toBe(wins)
@@ -221,7 +225,7 @@ test('a copy that gave up the lease leaves it to another copy', async ($, on) =>
   expect(r.lease.cell.value!.instance).toBe('')
   // Another copy comes up and takes it.
   r.lease.other.alive = true
-  r.lease.other.lease = { instance: 'other-copy', startedAt: r.clock.now() - 60_000 * 2, renewedAt: r.clock.now() }
+  r.lease.other.lease = { instance: 'other-copy', startedAt: r.clock.now() - 60_000 * 2, renewedAt: r.clock.now(), version: PLUGIN_VERSION }
   const before = r.calls.length
   await r.clock.advance(5 * 60_000)
   expect(r.calls.length).toBe(before)
@@ -288,4 +292,70 @@ test('session.start again in the same load starts no second interval', async ($,
   const from = r.calls.length
   await r.clock.advance(4 * POLL_MS)
   expect(r.calls.length - from).toBe(4)
+})
+
+// 0.3.15 (Dashera task d217e44d): the newest version keeps the
+// conversation. A newer copy takes the lease from an older one (one before
+// 0.3.15 writes no version); a copy that finds a newer one holding it stops
+// for good and never takes the lease again. Each copy names its kind.
+
+test('copyKindPrefix: installed, session mod or --plugin-dir, from its own folder', () => {
+  expect(copyKindPrefix('/Users/a/.claude/plugins/cache/dashera-claude/dashera/0.3.15')).toBe('synced:dashera-claude:')
+  expect(copyKindPrefix('C:\\Users\\a\\.claude\\plugins\\cache\\my-market\\dashera\\0.3.15')).toBe('synced:my-market:')
+  expect(copyKindPrefix('/Users/a/.claude/plugins/marketplaces/x/dashera')).toBe('synced-')
+  expect(copyKindPrefix('/Users/a/.claude/dev-mods/abc-123/dashera')).toBe('clone-')
+  expect(copyKindPrefix('/Users/a/Projects/dashera-claude')).toBe('dir-')
+  expect(copyKindPrefix(undefined)).toBe('')
+})
+
+test('compareVersions: part by part, a missing version oldest', () => {
+  expect(compareVersions('0.3.15', '0.3.9')).toBe(1)
+  expect(compareVersions('0.3.9', '0.3.15')).toBe(-1)
+  expect(compareVersions('0.3.15', '0.3.15')).toBe(0)
+  expect(compareVersions(undefined, '0.3.1')).toBe(-1)
+})
+
+test('leaseStep with versions: take from an older copy, retire before a newer one', () => {
+  const now = 100_000
+  const me = { instance: 'm', startedAt: 60_000, version: '0.3.15' }
+  // A fresh lease held by a copy before 0.3.15 (no version): take it.
+  expect(leaseStep({ instance: 'o', startedAt: 0, renewedAt: now - 1000 }, me, now)).toBe('take')
+  expect(leaseStep({ instance: 'o', startedAt: 0, renewedAt: now - 1000, version: '0.3.14' }, me, now)).toBe('take')
+  // A newer copy holds it: stop for good.
+  expect(leaseStep({ instance: 'o', startedAt: 0, renewedAt: now - 1000, version: '0.3.16' }, me, now)).toBe('retire')
+  // A newer copy's lease gone stale: taken as before.
+  expect(leaseStep({ instance: 'o', startedAt: 0, renewedAt: now - LEASE_STALE_MS - 1, version: '0.3.16' }, me, now)).toBe('take')
+  // Same version: the 0.3.8 rules.
+  expect(leaseStep({ instance: 'o', startedAt: 0, renewedAt: now - 1000, version: '0.3.15' }, me, now)).toBe('wait')
+  // A copy whose prompts don't enter never takes it, even from an older one.
+  expect(leaseStep({ instance: 'o', startedAt: 0, renewedAt: now - 1000 }, me, now, true)).toBe('wait')
+})
+
+test('an older copy holds the lease: this newer copy takes it and checks', async ($, on) => {
+  const r = await live($, on)
+  r.lease.other.alive = true
+  // A copy before 0.3.15 (no version) came up a minute earlier.
+  r.lease.other.lease = { instance: 'old-copy', startedAt: r.startedAt - 60_000, renewedAt: r.startedAt }
+  await start($)
+  await r.clock.advance(6_000 + POLL_MS)
+  expect(r.calls.length).toBeGreaterThan(0)
+  expect(r.lease.cell.value!.instance).toBe(r.calls[0]!.instance as string)
+  expect(r.lease.cell.value!.version).toBe(PLUGIN_VERSION)
+})
+
+test('a newer copy holds the lease: this copy stops for good, even after the newer one goes', async ($, on) => {
+  const r = await live($, on)
+  r.lease.other.alive = true
+  r.lease.other.lease = { instance: 'new-copy', startedAt: r.startedAt - 60_000, renewedAt: r.startedAt, version: '99.0.0' }
+  await start($)
+  r.state.answer = { pending: true, marker: 'm1' }
+  await r.clock.advance(2 * 60_000)
+  expect(r.calls).toHaveLength(0)
+  expect(r.statuses.at(-1)).toBe(RETIRED_STATUS)
+  // The newer copy goes away: this one still never takes the lease.
+  r.lease.other.alive = false
+  await r.clock.advance(10 * 60_000)
+  expect(r.calls).toHaveLength(0)
+  expect(r.prompts).toHaveLength(0)
+  expect(r.lease.cell.value!.instance).toBe('new-copy')
 })
