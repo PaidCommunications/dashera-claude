@@ -360,6 +360,40 @@ export function newInstanceId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
 }
 
+// ---- Which copy this is (0.3.15, Dashera task d217e44d) ----
+// With two copies in one conversation Dashera names the older one to remove
+// and the step for its kind. A copy says its kind as its instance id's
+// prefix, read from its own folder ($.plugin.root): "synced:<marketplace>:"
+// for an installed plugin (~/.claude/plugins/cache/<marketplace>/...),
+// "clone-" for a session mod (a dev-mods folder), "dir-" for anything else
+// (--plugin-dir or CLAUDE_CODE_PLUGIN_DIRS). Never the folder itself.
+/** The instance prefix for a copy loaded from this folder. */
+export function copyKindPrefix(root: string | null | undefined): string {
+  const r = (root ?? '').replace(/\\/g, '/')
+  const cached = /\/\.claude\/plugins\/cache\/([^/]+)\//.exec(r)
+  if (cached) {
+    const market = cached[1]!.replace(/[^A-Za-z0-9._-]/g, '').slice(0, 40)
+    return market ? `synced:${market}:` : 'synced-'
+  }
+  if (/\/\.claude\/plugins\//.test(r)) return 'synced-'
+  if (/\/dev-mods\//.test(r)) return 'clone-'
+  return r ? 'dir-' : ''
+}
+
+/** Versions compared part by part; a missing version is the oldest. */
+export function compareVersions(a: string | null | undefined, b: string | null | undefined): number {
+  if (a === b) return 0
+  if (!a) return -1
+  if (!b) return 1
+  const pa = a.split('.').map(n => Number.parseInt(n, 10) || 0)
+  const pb = b.split('.').map(n => Number.parseInt(n, 10) || 0)
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] ?? 0) - (pb[i] ?? 0)
+    if (d !== 0) return d < 0 ? -1 : 1
+  }
+  return 0
+}
+
 /** Whether this Dashera tells plugin copies apart (its tool list says so). */
 export const takesInstance = (t: { description: string }) => /\binstance\b/.test(t.description)
 
@@ -630,6 +664,9 @@ export const LEASE_FRESH_MS = POLL_MS
 export const LEASE_STALE_MS = 2 * POLL_MS
 /** What a copy that waits for the lease shows. */
 export const OTHER_COPY_STATUS = 'Live on Dashera: another copy is active'
+/** What a copy shows once a newer copy runs in this conversation (0.3.15). */
+export const RETIRED_STATUS =
+  'Live on Dashera: stopped for good (a newer copy of the plugin runs in this conversation; remove this one)'
 /** What a copy whose prompts don't enter shows while it waits. */
 export const BROKEN_STATUS = 'Live on Dashera: prompts from this copy are not entering (handing over)'
 /** How long a prompt's submit result stays on the status line. */
@@ -694,12 +731,20 @@ export function firstUp(a: { startedAt: number; instance: string }, b: { started
  */
 export function leaseStep(
   lease: LiveCopyLease | undefined,
-  me: { instance: string; startedAt: number },
+  me: { instance: string; startedAt: number; version?: string },
   now: number,
   broken = false,
-): 'hold' | 'take' | 'wait' {
+): 'hold' | 'take' | 'wait' | 'retire' {
   if (!lease || !lease.instance) return 'take'
   if (lease.instance === me.instance) return 'hold'
+  // The newest version keeps the conversation (0.3.15): a newer copy takes
+  // a fresh lease from an older one (one before 0.3.15 writes no version),
+  // and a copy that finds a newer one holding it stops for good.
+  if (me.version) {
+    const v = compareVersions(me.version, lease.version)
+    if (v > 0 && !broken) return 'take'
+    if (v < 0 && now - lease.renewedAt <= LEASE_STALE_MS) return 'retire'
+  }
   if (now - lease.renewedAt > LEASE_STALE_MS) return 'take'
   const together = Math.abs(lease.startedAt - me.startedAt) < LEASE_FRESH_MS
   if (!broken && together && firstUp(me, lease)) return 'take'
@@ -844,7 +889,12 @@ export const register: Register = on => {
   let resumed = false
   let resumedTranscript: string | null = null
   // This copy of the plugin (0.3.1): Dashera wakes only the newest copy.
-  const instance = newInstanceId()
+  // Its kind goes in front once its folder is known (0.3.15).
+  let instance = newInstanceId()
+  let kindSet = false
+  // A newer copy runs in this conversation (0.3.15): this one never checks
+  // or takes the lease again, in this load.
+  let retired = false
   // One live copy per conversation (0.3.8): when this copy came up; this
   // load's interval and timers, ended at session.end; and the delivery
   // report: the latest prompt's result until a check carries it, drops in a
@@ -1039,7 +1089,18 @@ export const register: Register = on => {
     // Another start in this load (0.3.8): the interval already runs; never a
     // second one beside it.
     if (interval) return started
+    if (retired) return started
     startedAt = await $.clock.now()
+    if (!kindSet) {
+      kindSet = true
+      let root: string | null = null
+      try {
+        root = $.plugin.root
+      } catch {
+        root = null
+      }
+      instance = `${copyKindPrefix(root)}${instance}`
+    }
     const timers = new Set<Timer>()
     const after = (ms: number, fn: () => void) => {
       const t: Timer = $.clock.after(ms, () => {
@@ -1276,9 +1337,13 @@ export const register: Register = on => {
       if (broken && now - brokenAt <= LEASE_STALE_MS) return false
       const held = await within($.state.get(LEASE), 2000)
       if (!held) return true
-      const step = leaseStep(held.value, { instance, startedAt }, now, broken)
+      const step = leaseStep(held.value, { instance, startedAt, version: PLUGIN_VERSION }, now, broken)
+      if (step === 'retire') {
+        retired = true
+        return false
+      }
       if (step === 'wait') return false
-      const w = await writeLease({ instance, startedAt, renewedAt: now }, held.version)
+      const w = await writeLease({ instance, startedAt, renewedAt: now, version: PLUGIN_VERSION }, held.version)
       // Another copy wrote first: the next tick reads what stands.
       return !(w && !w.isSet)
     }
@@ -1313,6 +1378,14 @@ export const register: Register = on => {
         tickAt = at
         // One live copy (0.3.8): no check while another copy holds the lease.
         if (!(await leaseTurn(at))) {
+          // A newer copy holds the conversation: stop for good, say so once.
+          if (retired) {
+            say(RETIRED_STATUS)
+            stillPending = false
+            due = null
+            void endChecks?.(false)
+            return
+          }
           say(broken ? BROKEN_STATUS : OTHER_COPY_STATUS)
           stillPending = false
           due = null
