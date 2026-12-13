@@ -2,6 +2,7 @@ import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
 import { safeOrgIds, safeSessionCode, wakePrompt } from '../hooks/register'
+import { trustDashera, withCheckIn } from './trust'
 
 // SEC-1 (12 Nov 2026, Dashera task 8ab0d831): an organization's name reached
 // the owner's Claude session as a prompt. Any organization that adds the
@@ -28,7 +29,8 @@ async function live($: Engine, on: On, answer: Record<string, unknown>) {
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: 'sess-safety' }))
   on('session.cwd', () => ({ value: '/w' }))
-  on('tool.list', () => ({ value: [{ name: TOOL, description: 'Dashera wake', mcp: true }] }))
+  on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description: 'Dashera wake', mcp: true }]) }))
+  trustDashera(on)
   on('tool.call', { tool: TOOL }, () => {
     const text = JSON.stringify({ pollSeconds: 15, ...answer })
     return { result: [{ type: 'text', text }], text }
@@ -58,7 +60,7 @@ test('a malicious organization name never reaches the wake prompt', async ($, on
     organizationIds: [ORG],
     session: { code: 'S-ABC123', name: null },
   })
-  expect(prompts).toEqual([wakePrompt([ORG])])
+  expect(prompts).toEqual([wakePrompt([ORG], 'mcp__dashera__')])
   for (const name of MALICIOUS) expect(prompts[0]).not.toContain(name)
   expect(prompts[0]).not.toMatch(/ignore previous|`|<|>|\n|SYSTEM/i)
   expect(prompts[0]!.length).toBeLessThan(200)
@@ -71,7 +73,7 @@ test('an older Dashera that sends only names gets the plain prompt', async ($, o
     organizations: MALICIOUS,
     session: { code: 'S-ABC123', name: null },
   })
-  expect(prompts).toEqual([wakePrompt()])
+  expect(prompts).toEqual([wakePrompt(undefined, 'mcp__dashera__')])
   for (const name of MALICIOUS) expect(prompts[0]).not.toContain(name)
 })
 
@@ -105,7 +107,7 @@ test('a session code is used only when it looks like one', async ($, on) => {
     organizationIds: [ORG],
     session: { code: evil, name: null },
   })
-  expect(prompts).toEqual([wakePrompt([ORG])])
+  expect(prompts).toEqual([wakePrompt([ORG], 'mcp__dashera__')])
   expect(statuses).toContain('Dashera: new work waiting')
   for (const s of statuses) expect(s ?? '').not.toContain('Ignore')
   await $.tool.call({ tool: 'mcp__dashera__check_in', organization: ORG } as never)

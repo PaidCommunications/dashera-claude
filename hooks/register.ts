@@ -168,15 +168,20 @@ export function safeSessionCode(code: unknown): string | null {
  * ever part of it. Claude Code adds its own framing around it; the plugin
  * fills in this session's code on check_in and advance_cursor itself.
  */
-export function wakePrompt(organizationIds?: unknown): string {
+export function wakePrompt(organizationIds?: unknown, prefix?: string | null): string {
   const ids = safeOrgIds(organizationIds)
+  // The confirmed connector whose check woke it (0.3.17), so the model runs
+  // that server's check_in and not another's of the same name.
+  const via = prefix && isPrefix(prefix) && /^mcp__[A-Za-z0-9_.-]+__$/.test(prefix)
+    ? ` Use the ${prefix}check_in tool.`
+    : ''
   if (ids.length === 0 || ids.length > MAX_PROMPT_ORGS) {
-    return 'New activity in Dashera. Run check_in with brief: true in each organization you work in.'
+    return `New activity in Dashera. Run check_in with brief: true in each organization you work in.${via}`
   }
   if (ids.length === 1) {
-    return `New activity in Dashera (organization id ${ids[0]}). Run check_in with brief: true, passing that id as organization.`
+    return `New activity in Dashera (organization id ${ids[0]}). Run check_in with brief: true, passing that id as organization.${via}`
   }
-  return `New activity in Dashera (organization ids ${ids.join(', ')}). Run check_in with brief: true in each, passing its id as organization.`
+  return `New activity in Dashera (organization ids ${ids.join(', ')}). Run check_in with brief: true in each, passing its id as organization.${via}`
 }
 // 30 s since 0.3.10 (8 Dec 2026): half the check-in load of 15 s. A wake-up
 // still comes within about a minute; the lease timings follow it.
@@ -559,6 +564,90 @@ export function dasheraConnectors(names: Iterable<string>): Set<string> {
   return out
 }
 
+// ---- The confirmed Dashera connector (0.3.17, security review 13 Dec 2026) ----
+// A tool's name and description are whatever its server says, so any MCP
+// server could offer a `wake_status` (and a `check_in`) and say "Dashera".
+// The plugin could then send it this conversation's details and take its
+// "something is waiting" as a reason to start a turn. Claude Code doesn't
+// tell a plugin a server's URL, so the owner confirms the connector once
+// (a dialog, kept in the plugin's store for every conversation on this
+// computer), and the plugin checks only through a confirmed connector:
+// never another server's wake_status, not even as a fallback.
+/** Where the confirmed (and refused) connectors are kept, across conversations. */
+export const TRUST_KEY = 'trustedConnectors'
+/** When a dialog last asked, so one computer asks once, not once per conversation. */
+export const TRUST_ASK_KEY = 'trustAsk'
+/** Another conversation asked less than this long ago: this one doesn't ask too. */
+export const TRUST_ASK_FRESH_MS = 10 * 60_000
+/** At most this many connectors are kept on either list. */
+export const TRUST_MAX = 20
+/**
+ * The confirmed and refused `mcp__<server>__` prefixes, and when the
+ * one-time migration for installs from before 0.3.17 ran on this computer.
+ */
+export type TrustRecord = { trusted: string[]; declined: string[]; migratedAt?: number }
+/** What the status line says while no connector is confirmed. */
+export const CONFIRM_STATUS = 'Live on Dashera: confirm your Dashera connector (/dashera-connectors)'
+/** What the status line says when every connector offered was refused. */
+export const NONE_CONFIRMED_STATUS = 'Live on Dashera: no confirmed Dashera connector (/dashera-connectors)'
+/** The note when the migration trusted the one connector an existing install was already using. */
+export const migratedNote = (prefix: string) =>
+  `Trusted ${serverOf(prefix)} as your Dashera connector (from before 0.3.17). /dashera-connectors to change.`
+/**
+ * The one-time migration (Lead, 13 Dec 2026): on a computer that used the
+ * plugin before 0.3.17 and has no trust record at all, the one connector
+ * offering Dashera's tools was already the one being checked, so trusting it
+ * adds no exposure; with two or more, or on a new install, the owner is
+ * asked. Returns the prefix to trust, or null. It runs once: whatever it
+ * decides, a record (with migratedAt) is written, and a reset keeps that.
+ */
+export function migrationPick(o: { recordAbsent: boolean; usedBefore: boolean; offered: ReadonlySet<string> }): string | null {
+  if (!o.recordAbsent || !o.usedBefore || o.offered.size !== 1) return null
+  return [...o.offered][0]!
+}
+
+const isPrefix = (p: unknown): p is string => typeof p === 'string' && /^mcp__[^\s]{1,200}__$/.test(p)
+/** The store's record, with anything malformed left out. */
+export function trustOf(v: unknown): TrustRecord {
+  const o = v && typeof v === 'object' ? (v as { trusted?: unknown; declined?: unknown }) : {}
+  const list = (x: unknown) => (Array.isArray(x) ? [...new Set(x.filter(isPrefix))].slice(0, TRUST_MAX) : [])
+  const trusted = list(o.trusted)
+  const at = (o as { migratedAt?: unknown }).migratedAt
+  return {
+    trusted,
+    declined: list(o.declined).filter(p => !trusted.includes(p)),
+    ...(typeof at === 'number' && Number.isFinite(at) ? { migratedAt: at } : {}),
+  }
+}
+/** The record with `prefix` confirmed (yes) or refused (no). */
+export function withAnswer(r: TrustRecord, prefix: string, yes: boolean): TrustRecord {
+  const trusted = r.trusted.filter(p => p !== prefix)
+  const declined = r.declined.filter(p => p !== prefix)
+  const kept = r.migratedAt !== undefined ? { migratedAt: r.migratedAt } : {}
+  return trustOf(
+    yes ? { trusted: [prefix, ...trusted], declined, ...kept } : { trusted, declined: [prefix, ...declined], ...kept },
+  )
+}
+/** The server's name in a prefix (`mcp__dashera__` → `dashera`). */
+export const serverOf = (prefix: string) => prefix.replace(/^mcp__/, '').replace(/__$/, '')
+/**
+ * The connectors to check through: the Dashera connectors (wake_status
+ * beside check_in or advance_cursor) the owner confirmed.
+ */
+export function checkedConnectors(connectors: ReadonlySet<string>, r: TrustRecord): Set<string> {
+  return new Set([...connectors].filter(p => r.trusted.includes(p)))
+}
+/** Dashera connectors in this session the owner has neither confirmed nor refused. */
+export function unconfirmed(connectors: ReadonlySet<string>, r: TrustRecord): string[] {
+  return [...connectors].filter(p => !r.trusted.includes(p) && !r.declined.includes(p))
+}
+/** The question for one connector. Only the server's name, never its own description. */
+export function confirmQuestion(prefix: string): string {
+  return `Is the MCP server "${serverOf(prefix)}" your Dashera connector? Live on Dashera checks only the connector you confirm, and its answers can start turns in your conversations. A claude.ai connector shows here as an id.`
+}
+export const CONFIRM_YES = 'Yes, it is Dashera'
+export const CONFIRM_NO = 'No'
+
 /** What the fill needs to know of this conversation's live session (0.3.9). */
 export type LiveSession = {
   code: string | null
@@ -869,6 +958,16 @@ export const register: Register = on => {
   let codePrefix: string | null = null
   let codeConnected = false
   let connectors: ReadonlySet<string> = new Set()
+  // The confirmed connector (0.3.17): the store's record as last read, the
+  // whether this session is
+  // interactive (someone could answer a dialog), whether a dialog is open,
+  // and whether one was dismissed here (then only the command asks again).
+  let trust: TrustRecord = { trusted: [], declined: [] }
+  let interactive = false
+  let confirming = false
+  let confirmDismissed = false
+  // Set at session.start: asks about connectors (force: the command asked).
+  let confirmConnectors: ((pending: string[], force?: boolean) => Promise<void>) | null = null
   let sessionWarned = false
   let showWarning: ((note: string) => void) | null = null
   // Rename sync (0.2.14): this conversation's title as its transcript last
@@ -1086,11 +1185,53 @@ export const register: Register = on => {
     return next(e)
   }).catch(($, e, next) => next(e))
 
+  // /dashera-connectors (0.3.17): shows which connectors are confirmed and
+  // asks about the rest now; "reset" forgets every answer on this computer.
+  on('command.run', { command: 'dashera-connectors' }, async ($, e) => {
+    confirmDismissed = false
+    if (e.args.trim().toLowerCase() === 'reset') {
+      // The migration never runs again after a reset: the marker stays.
+      trust = { trusted: [], declined: [], migratedAt: trust.migratedAt ?? (await $.clock.now()) }
+      try {
+        await $.store.set(TRUST_KEY, trust)
+      } catch {
+        return { text: 'Live on Dashera: could not reset the confirmed connectors. Try again.' }
+      }
+      return { text: 'Live on Dashera: every connector answer is forgotten on this computer. It asks again at the next check.' }
+    }
+    try {
+      trust = trustOf(await $.store.get(TRUST_KEY))
+    } catch {
+      // Keep the last record.
+    }
+    const offered = dasheraConnectors((await $.tool.list()).map(t => t.name))
+    const ask = [...offered].filter(p => !trust.trusted.includes(p))
+    const names = (l: string[]) => (l.length ? l.map(serverOf).join(', ') : 'none')
+    void confirmConnectors?.(ask, true)
+    return {
+      text: [
+        `Live on Dashera checks through: ${names(trust.trusted)}.`,
+        `Refused: ${names(trust.declined)}.`,
+        ask.length ? `Asking now about: ${names(ask)}.` : 'No other connector in this session offers Dashera\'s tools.',
+      ].join(' '),
+    }
+  })
+
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     // Another start in this load (0.3.8): the interval already runs; never a
     // second one beside it.
     if (interval) return started
+    // Someone at the keyboard can answer the connector dialog (0.3.17).
+    interactive = (e as { isInteractive?: boolean }).isInteractive !== false
+    void Promise.resolve()
+      .then(() =>
+        $.command.register({
+          name: 'dashera-connectors',
+          description: 'Live on Dashera: confirm which MCP connector is Dashera, or start over with "reset"',
+        }),
+      )
+      .catch(() => undefined)
     startedAt = await $.clock.now()
     if (!kindSet) {
       kindSet = true
@@ -1293,7 +1434,7 @@ export const register: Register = on => {
       delivering = true
       try {
         const answer = await within(
-          $.prompt.submit({ text: wakePrompt(d.orgs) }).then(
+          $.prompt.submit({ text: wakePrompt(d.orgs, lastGood ? mcpPrefix(lastGood) : null) }).then(
             r => ('drop' in r && r.drop !== undefined ? 'dropped' : 'entered'),
             () => 'dropped' as const,
           ),
@@ -1356,6 +1497,89 @@ export const register: Register = on => {
       if (!release) return
       const held = await within($.state.get(LEASE), 2000)
       if (held && held.value?.instance === instance) await writeLease(RELEASED, held.version)
+    }
+    // The owner's record of confirmed connectors (0.3.17), read before each
+    // check; a read that fails keeps the last one.
+    // 'absent': no record was ever written on this computer.
+    const readTrust = async (): Promise<'present' | 'absent' | 'failed'> => {
+      try {
+        const v = await within($.store.get(TRUST_KEY), 2000)
+        if (v === undefined || v === null) return 'absent'
+        trust = trustOf(v)
+        return 'present'
+      } catch {
+        // Keep the last record.
+        return 'failed'
+      }
+    }
+    // The one-time migration (0.3.17): see migrationPick.
+    const migrateTrust = async (offered: ReadonlySet<string>) => {
+      // A conversation with no Dashera tools (another folder, a connector
+      // still connecting) decides nothing: the record stays absent and the
+      // next check or conversation tries again.
+      if (offered.size === 0) return
+      let usedBefore = false
+      try {
+        const conv = await within($.store.get(CONVERSATIONS_KEY), 2000)
+        const legacy = await within($.store.get(LEGACY_CONTINUITY_KEY), 2000)
+        usedBefore = (conv !== undefined && conv !== null) || (legacy !== undefined && legacy !== null)
+      } catch {
+        return
+      }
+      // Asked again just before writing: another conversation may have
+      // written the record meanwhile.
+      if ((await readTrust()) !== 'absent') return
+      const pick = migrationPick({ recordAbsent: true, usedBefore, offered })
+      const now = await $.clock.now()
+      trust = pick ? { trusted: [pick], declined: [], migratedAt: now } : { trusted: [], declined: [], migratedAt: now }
+      try {
+        await within($.store.set(TRUST_KEY, trust), 2000)
+      } catch {
+        // Kept in memory; written at the next answer.
+      }
+      if (pick) {
+        showSubmit(migratedNote(pick))
+        $.ui.log(`Live on Dashera: ${migratedNote(pick)}`)
+      }
+    }
+    // Ask the owner about each unconfirmed connector, one dialog at a time,
+    // never during a turn, never where nobody can answer, and not while
+    // another conversation on this computer asked within TRUST_ASK_FRESH_MS.
+    confirmConnectors = async (pending: string[], force = false) => {
+      if (confirming || pending.length === 0) return
+      if (!force && (confirmDismissed || !interactive)) return
+      const now = await $.clock.now()
+      if (!force && turnLive(now)) return
+      confirming = true
+      try {
+        if (!force) {
+          const asked = await within($.store.get(TRUST_ASK_KEY), 2000).catch(() => undefined)
+          const at = asked && typeof asked === 'object' ? (asked as { at?: unknown }).at : undefined
+          if (typeof at === 'number' && now - at >= 0 && now - at < TRUST_ASK_FRESH_MS) return
+        }
+        await within($.store.set(TRUST_ASK_KEY, { at: now }), 2000)?.catch(() => undefined)
+        for (const prefix of pending) {
+          let answer: string
+          try {
+            answer = await $.ui.ask(confirmQuestion(prefix), {
+              header: 'Dashera',
+              options: [CONFIRM_YES, CONFIRM_NO],
+            })
+          } catch {
+            // Dismissed, or nobody to ask: only the command asks again here.
+            confirmDismissed = true
+            return
+          }
+          // Free text under "Other" is neither answer: ask again later.
+          if (answer !== CONFIRM_YES && answer !== CONFIRM_NO) continue
+          await readTrust()
+          trust = withAnswer(trust, prefix, answer === CONFIRM_YES)
+          await within($.store.set(TRUST_KEY, trust), 2000)?.catch(() => undefined)
+        }
+        checkSoon?.()
+      } finally {
+        confirming = false
+      }
     }
     const tick = async () => {
       if (polling || !interval) return
@@ -1430,14 +1654,31 @@ export const register: Register = on => {
           await readTitle()
         }
         const tools = await $.tool.list()
-        const found = wakeTools(tools, lastGood)
         // The Dashera connectors (0.3.9): a wake_status beside check_in or
-        // advance_cursor under one prefix.
-        connectors = dasheraConnectors(tools.map(t => t.name))
-        // The Dashera connectors' prefixes, so their calls read "Using Dashera".
-        for (const t of found) {
-          const p = /dashera/i.test(t.description + t.name) ? mcpPrefix(t.name) : null
-          if (p) dasheraPrefixes.add(p)
+        // advance_cursor under one prefix. From 0.3.17 only those the owner
+        // confirmed are checked, written to or woken through.
+        const offered = dasheraConnectors(tools.map(t => t.name))
+        if ((await readTrust()) === 'absent') await migrateTrust(offered)
+        connectors = checkedConnectors(offered, trust)
+        const found = wakeTools(tools, lastGood).filter(t => {
+          const p = mcpPrefix(t.name)
+          return p !== null && connectors.has(p)
+        })
+        // The confirmed connectors' prefixes, so their calls read "Using
+        // Dashera": rebuilt each check, so a forgotten one drops out.
+        dasheraPrefixes.clear()
+        for (const p of connectors) dasheraPrefixes.add(p)
+        if (found.length === 0 && unconfirmed(offered, trust).length > 0) {
+          // A connector offers Dashera's tools and nobody has said whether
+          // it is Dashera: ask (once per computer), and check nothing yet.
+          say(CONFIRM_STATUS)
+          void confirmConnectors?.(unconfirmed(offered, trust))
+          return
+        }
+        if (found.length === 0 && offered.size > 0) {
+          // Every connector offering Dashera's tools was refused.
+          say(NONE_CONFIRMED_STATUS)
+          return
         }
         if (found.length === 0) {
           // Connected to a Dashera that predates it, or not at all.

@@ -8,6 +8,7 @@ import {
   refusedSessionArg,
   sessionWarningCode,
 } from '../hooks/register'
+import { trustDashera } from './trust'
 
 // Filling session on Dashera writes (0.3.9, Release 2b).
 const D = 'mcp__dashera__'
@@ -45,6 +46,7 @@ async function liveAs(
   ]
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('tool.list', () => ({ value: tools.map(name => ({ name, description: 'Dashera', mcp: true })) }))
+  trustDashera(on)
   on('tool.call', (_, e) => {
     const { tool, tool_use_id: _id, ...args } = e as unknown as Args & { tool: string; tool_use_id?: string }
     if (/__wake_status$/.test(tool)) {

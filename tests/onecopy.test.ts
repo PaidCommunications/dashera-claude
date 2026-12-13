@@ -15,6 +15,7 @@ import { POLL_MS,
 } from '../hooks/register'
 import type { LiveCopyLease } from '../types'
 import { PLUGIN_VERSION } from '../hooks/version'
+import { trustDashera, withCheckIn } from './trust'
 
 // 0.3.8 (16 Nov 2026): one live copy per conversation. A conversation had
 // two copies of the plugin checking in from one process, and the copy
@@ -69,7 +70,8 @@ async function live($: Engine, on: On, opts: { description?: string; drop?: bool
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
   on('session.id', () => ({ value: 'sess-one' }))
   on('session.cwd', () => ({ value: '/w' }))
-  on('tool.list', () => ({ value: [{ name: TOOL, description: opts.description ?? PLAIN, mcp: true }] }))
+  on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description: opts.description ?? PLAIN, mcp: true }]) }))
+  trustDashera(on)
   on('tool.call', { tool: TOOL }, (_, e) => {
     calls.push({ ...(e as unknown as Args) })
     callAt.push(clock.now())
@@ -248,7 +250,7 @@ test("a wake-up's result shows for 60 s and goes once as deliveryResult", async 
   await r.clock.advance(6_000)
   r.state.answer = { pending: true, marker: 'm1' }
   await r.clock.advance(POLL_MS + 25_000)
-  expect(r.prompts).toEqual([wakePrompt()])
+  expect(r.prompts).toEqual([wakePrompt(undefined, 'mcp__dashera__')])
   expect(r.statuses.some(s => s.includes('wake-up entered'))).toBe(true)
   r.state.answer = { pending: false, marker: null }
   await r.clock.advance(POLL_MS)

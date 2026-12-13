@@ -9,6 +9,7 @@ import { POLL_MS,
   takesInstance,
   transcriptSessionIds,
 } from '../hooks/register'
+import { TRUST_SEED, withCheckIn } from './trust'
 
 // 0.3.0 (Julian, 8 Nov 2026): a connected conversation that goes on under a
 // new Claude Code session id names the id it last checked in under while
@@ -22,7 +23,7 @@ type Check = Record<string, unknown>
 function connector(on: Parameters<Parameters<typeof test>[1]>[1], checks: Check[], description = DESC) {
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.cwd', () => ({ value: '/Users/j/crm' }))
-  on('tool.list', () => ({ value: [{ name: TOOL, description }] }))
+  on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description }]) }))
   on('ui.status', () => ({ value: undefined }))
   on('tool.call', { tool: TOOL }, (_, e) => {
     checks.push({ ...(e as unknown as Check) })
@@ -33,7 +34,7 @@ function connector(on: Parameters<Parameters<typeof test>[1]>[1], checks: Check[
 
 test('a new session id in the same process sends the id it continues, then stops', async ($, on) => {
   const clock = mock.clock(on)
-  mock.store(on)
+  mock.store(on, TRUST_SEED)
   let id = 'conv-old'
   on('session.id', () => ({ value: id }))
   const checks: Check[] = []
@@ -68,7 +69,7 @@ const transcript = (...ids: string[]) =>
 
 /** The plugin's store, as earlier processes left it, readable and writable. */
 function storeOf(on: Parameters<Parameters<typeof test>[1]>[1], initial: Record<string, unknown>) {
-  const store: Record<string, unknown> = { ...initial }
+  const store: Record<string, unknown> = { ...TRUST_SEED, ...initial }
   on('store.get', (_, e) => ({ value: store[e.key] }))
   on('store.set', (_, e) => {
     store[e.key] = JSON.parse(JSON.stringify(e.value))
@@ -159,7 +160,7 @@ test('a fork is a new conversation: nothing carried over', async ($, on) => {
 
 test('a new conversation (not a resume) never claims a stored id', async ($, on) => {
   const clock = mock.clock(on)
-  mock.store(on, { [CONVERSATIONS_KEY]: { 'conv-old': { at: Date.now() - 60_000 } } })
+  mock.store(on, { ...TRUST_SEED, [CONVERSATIONS_KEY]: { 'conv-old': { at: Date.now() - 60_000 } } })
   on('session.id', () => ({ value: 'conv-fresh' }))
   const checks: Check[] = []
   connector(on, checks)
@@ -185,7 +186,7 @@ test('0.3.0\'s per-folder ids are cleared once connected', async ($, on) => {
 
 test('each copy of the plugin names itself, to a Dashera that takes it', async ($, on) => {
   const clock = mock.clock(on)
-  mock.store(on)
+  mock.store(on, TRUST_SEED)
   on('session.id', () => ({ value: 'conv-i' }))
   const checks: Check[] = []
   connector(on, checks, `${DESC} Each copy of the plugin also sends its own instance id.`)
@@ -200,7 +201,7 @@ test('each copy of the plugin names itself, to a Dashera that takes it', async (
 
 test('an older Dashera without instance never gets it', async ($, on) => {
   const clock = mock.clock(on)
-  mock.store(on)
+  mock.store(on, TRUST_SEED)
   on('session.id', () => ({ value: 'conv-j' }))
   const checks: Check[] = []
   connector(on, checks)
@@ -212,7 +213,7 @@ test('an older Dashera without instance never gets it', async ($, on) => {
 
 test('a /clear starts a new conversation: nothing carried over', async ($, on) => {
   const clock = mock.clock(on)
-  mock.store(on)
+  mock.store(on, TRUST_SEED)
   let id = 'conv-a'
   on('session.id', () => ({ value: id }))
   const checks: Check[] = []
@@ -231,7 +232,7 @@ test('a /clear starts a new conversation: nothing carried over', async ($, on) =
 
 test('an older Dashera whose tool list lacks previousSessionId never gets it', async ($, on) => {
   const clock = mock.clock(on)
-  mock.store(on)
+  mock.store(on, TRUST_SEED)
   let id = 'o-1'
   on('session.id', () => ({ value: id }))
   const checks: Check[] = []

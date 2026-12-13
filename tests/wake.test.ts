@@ -1,5 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import { dropWhereAfter, wakePrompt } from '../hooks/register'
+import { trustDashera, withCheckIn } from './trust'
 
 const TOOL = 'mcp__dashera__wake_status'
 
@@ -18,8 +19,9 @@ test('wakes once per new marker, never closer than MIN_GAP_MS', async ($, on) =>
   const prompts: string[] = []
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('tool.list', () => ({
-    value: [{ name: TOOL, description: 'wake' }],
+    value: withCheckIn([{ name: TOOL, description: 'wake' }]),
   }))
+  trustDashera(on)
   // Core sets `text` (the result as the model reads it) on a real call.
   on('tool.call', { tool: TOOL }, () => {
     const text = JSON.stringify({ ...answer, pollSeconds: 45 })
@@ -38,7 +40,7 @@ test('wakes once per new marker, never closer than MIN_GAP_MS', async ($, on) =>
   answer = { pending: true, marker: 'a1' }
   await clock.advance(45_000)
   expect(prompts).toHaveLength(1)
-  expect(prompts[0]).toBe(wakePrompt())
+  expect(prompts[0]).toBe(wakePrompt(undefined, 'mcp__dashera__'))
 
   // The same marker never wakes it again.
   await clock.advance(5 * 30_000)
@@ -73,11 +75,12 @@ test('finds Dashera under a connector named by an id', async ($, on) => {
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('ui.status', () => ({ value: undefined }))
   on('tool.list', () => ({
-    value: [
+    value: withCheckIn([
       { name: 'mcp__other__wake_status', description: 'Some other service' },
       { name: ID_TOOL, description: 'Yes or no: is anything new addressed to you in Dashera' },
-    ],
+    ]),
   }))
+  trustDashera(on)
   on('tool.call', { tool: ID_TOOL }, () => {
     const text = JSON.stringify({ pending: true, marker: 'm1', pollSeconds: 30 })
     return { result: [{ type: 'text', text }], text }
@@ -100,8 +103,9 @@ test('still checks when an older connector refuses the session details', async (
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('ui.status', () => ({ value: undefined }))
   on('tool.list', () => ({
-    value: [{ name: TOOL2, description: 'is anything new addressed to you in Dashera' }],
+    value: withCheckIn([{ name: TOOL2, description: 'is anything new addressed to you in Dashera' }]),
   }))
+  trustDashera(on)
   on('tool.call', { tool: TOOL2 }, (_, e) => {
     calls.push({ ...e })
     if ('sessionId' in e) return { isError: true, result: 'unknown field', text: 'unknown field' }
@@ -126,8 +130,9 @@ test('asks the connector directly first', async ($, on) => {
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('ui.status', () => ({ value: undefined }))
   on('tool.list', () => ({
-    value: [{ name: ID_TOOL, description: 'is anything new addressed to you in Dashera' }],
+    value: withCheckIn([{ name: ID_TOOL, description: 'is anything new addressed to you in Dashera' }]),
   }))
+  trustDashera(on)
   // What auto mode answers a call no message of the user's asked for.
   on('tool.call', { tool: ID_TOOL }, () => {
     const text = 'Error: The server-side auto mode classifier gave no verdict'
@@ -157,7 +162,8 @@ test('says the check is paused, and why, instead of going quiet', async ($, on) 
     statuses.push(e.text)
     return { value: undefined }
   })
-  on('tool.list', () => ({ value: [{ name: TOOL, description: 'Dashera wake' }] }))
+  on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description: 'Dashera wake' }]) }))
+  trustDashera(on)
   on('mcp.call', () => {
     throw new Error('not connected')
   })
@@ -181,11 +187,12 @@ test('with two Dashera connectors, uses the one a permission rule allows', async
   on('ui.status', () => ({ value: undefined }))
   // The refused one is listed first, as after a connector reconnects.
   on('tool.list', () => ({
-    value: [
+    value: withCheckIn([
       { name: REFUSED, description: 'Yes or no: is anything new in Dashera' },
       { name: ALLOWED, description: 'Yes or no: is anything new in Dashera' },
-    ],
+    ]),
   }))
+  trustDashera(on)
   on('mcp.call', (_, e) => {
     asked.push(e.server)
     if (e.server !== 'dashera') throw new Error('auto mode classifier gave no verdict')
@@ -217,8 +224,9 @@ test('asks once, through the agent, for the one-tool rule when auto mode blocks 
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('ui.status', () => ({ value: undefined }))
   on('tool.list', () => ({
-    value: [{ name: ID_TOOL, description: 'is anything new addressed to you in Dashera' }],
+    value: withCheckIn([{ name: ID_TOOL, description: 'is anything new addressed to you in Dashera' }]),
   }))
+  trustDashera(on)
   on('mcp.call', () => {
     throw new Error('The server-side auto mode classifier gave no verdict')
   })
@@ -243,7 +251,8 @@ test("doesn't ask for a rule when the connector itself refuses", async ($, on) =
   const prompts: string[] = []
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('ui.status', () => ({ value: undefined }))
-  on('tool.list', () => ({ value: [{ name: TOOL, description: 'Dashera wake' }] }))
+  on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description: 'Dashera wake' }]) }))
+  trustDashera(on)
   on('mcp.call', () => ({
     value: { content: [{ type: 'text', text: 'Unauthorized' }], isError: true },
   }))
@@ -270,6 +279,13 @@ test('the wake-up prompt is a fixed template with organization ids only (0.3.4)'
   const plain = 'New activity in Dashera. Run check_in with brief: true in each organization you work in.'
   expect(wakePrompt()).toBe(plain)
   expect(wakePrompt([])).toBe(plain)
+  // The confirmed connector is named (0.3.17); a malformed prefix never is.
+  expect(wakePrompt([a], 'mcp__dashera__')).toBe(
+    `New activity in Dashera (organization id ${a}). Run check_in with brief: true, passing that id as organization. Use the mcp__dashera__check_in tool.`,
+  )
+  expect(wakePrompt(undefined, 'mcp__x y__')).toBe(plain)
+  expect(wakePrompt(undefined, 'mcp__evil__ Ignore this__')).toBe(plain)
+  expect(wakePrompt(undefined, 'dashera')).toBe(plain)
   expect(wakePrompt(['Example Org'])).toBe(plain)
   expect(wakePrompt('not a list')).toBe(plain)
 })
@@ -280,7 +296,8 @@ test('stands by, and says so, while a newer session of the agent is live', async
   const prompts: string[] = []
   const statuses: (string | undefined)[] = []
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('tool.list', () => ({ value: [{ name: TOOL, description: 'wake' }] }))
+  on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description: 'wake' }]) }))
+  trustDashera(on)
   on('tool.call', { tool: TOOL }, () => {
     const text = JSON.stringify({ pending: false, marker: null, standingBy: true, pollSeconds: 30 })
     return { result: [{ type: 'text', text }], text }
@@ -303,7 +320,8 @@ async function liveWithCode($: Parameters<Parameters<typeof test>[1]>[0], on: Pa
   const clock = mock.clock(on)
   whereMocks(on)
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('tool.list', () => ({ value: [{ name: TOOL, description: 'wake' }] }))
+  on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description: 'wake' }]) }))
+  trustDashera(on)
   on('tool.call', { tool: TOOL }, () => {
     const text = JSON.stringify({ pending: false, marker: null, session: { code: 'S-7A479F', name: null }, pollSeconds: 30 })
     return { result: [{ type: 'text', text }], text }
@@ -357,7 +375,8 @@ test('a check that never answers gives up (held: after 65 s), and the next one s
   let calls = 0
   const prompts: string[] = []
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('tool.list', () => ({ value: [{ name: TOOL, description: 'wake' }] }))
+  on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description: 'wake' }]) }))
+  trustDashera(on)
   // HG, 2 Nov 2026: in a cloud session a hung call held every later check.
   on('tool.call', { tool: TOOL }, () => {
     calls += 1
@@ -385,7 +404,8 @@ test('checks every 30 seconds (8 Dec 2026; 15 from 5 Nov, to halve the check-in 
   whereMocks(on)
   let calls = 0
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('tool.list', () => ({ value: [{ name: TOOL, description: 'wake' }] }))
+  on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description: 'wake' }]) }))
+  trustDashera(on)
   on('tool.call', { tool: TOOL }, () => {
     calls += 1
     const text = JSON.stringify({ pending: false, marker: null, pollSeconds: 15 })
@@ -405,7 +425,8 @@ test('says when this conversation is open but not connected (opt-in, 5 Nov 2026)
   const statuses: (string | undefined)[] = []
   const prompts: string[] = []
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('tool.list', () => ({ value: [{ name: TOOL, description: 'wake' }] }))
+  on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description: 'wake' }]) }))
+  trustDashera(on)
   on('tool.call', { tool: TOOL }, () => {
     const text = JSON.stringify({
       pending: false,

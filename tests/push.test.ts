@@ -3,6 +3,7 @@ import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
 import { POLL_MS, PUSH_MIN_GAP_MS, WAIT_SECONDS, refusedWait, takesWait, wakePrompt } from '../hooks/register'
 import type { LiveCopyLease } from '../types'
+import { trustDashera, withCheckIn } from './trust'
 
 // 0.3.11 (8 Dec 2026, Julian: "Push not pull"): a Dashera whose wake_status
 // takes waitSeconds holds an idle check open until something for the agent
@@ -36,7 +37,8 @@ async function live($: Engine, on: On, opts: { description?: string; holds?: boo
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: 'sess-push' }))
   on('session.cwd', () => ({ value: '/w' }))
-  on('tool.list', () => ({ value: [{ name: TOOL, description: opts.description ?? PUSH, mcp: true }] }))
+  on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description: opts.description ?? PUSH, mcp: true }]) }))
+  trustDashera(on)
   // A held call ends when it is notified or its wait runs out; run() steps
   // the clock a second at a time and ends the calls whose wait ran out.
   const holds: { until: number; end: () => void }[] = []
@@ -125,7 +127,7 @@ test('a new item answers the held call at once and wakes within the burst wait',
   r.server.notify!()
   // The burst's 20-second wait, then the wake-up: far under a POLL_MS cycle plus the wait.
   await r.run(21_000)
-  expect(r.prompts).toEqual([wakePrompt()])
+  expect(r.prompts).toEqual([wakePrompt(undefined, 'mcp__dashera__')])
 })
 
 test('the lease is renewed while a check is held, with no extra call', async ($, on) => {

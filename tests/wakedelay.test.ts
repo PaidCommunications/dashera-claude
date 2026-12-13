@@ -2,6 +2,7 @@ import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
 import { MIN_GAP_MS, POLL_MS, WAKE_DEBOUNCE_MS, STUCK_TURN_MS, WAKE_MAX_WAIT_MS, wakePrompt } from '../hooks/register'
+import { trustDashera, withCheckIn } from './trust'
 
 // 0.3.3 (12 Nov 2026): a mention that addressed a live session woke it 23
 // minutes late once and never another time (found 3h44m later). 0.3.2 marked
@@ -23,7 +24,8 @@ async function live($: Engine, on: On, opts: { drop?: () => boolean } = {}) {
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: 'sess-delay' }))
   on('session.cwd', () => ({ value: '/w' }))
-  on('tool.list', () => ({ value: [{ name: TOOL, description: 'Dashera wake', mcp: true }] }))
+  on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description: 'Dashera wake', mcp: true }]) }))
+  trustDashera(on)
   on('tool.call', { tool: TOOL }, () => {
     const text = JSON.stringify({ ...state.answer, session: { code: 'S-C0721A', name: null }, pollSeconds: 15 })
     return { result: [{ type: 'text', text }], text }
@@ -54,7 +56,7 @@ async function busyFor($: Engine, clock: { advance: (ms: number) => Promise<unkn
 }
 
 const ORG = '0b6f4a1e-6d2c-4c1b-9f43-2a7d8e5b1c01'
-const WAKE = wakePrompt([ORG])
+const WAKE = wakePrompt([ORG], 'mcp__dashera__')
 
 test('a burst never waits more than 30 s from its first item', () => {
   expect(WAKE_MAX_WAIT_MS).toBe(30_000)
