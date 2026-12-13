@@ -581,10 +581,30 @@ export const TRUST_ASK_KEY = 'trustAsk'
 export const TRUST_ASK_FRESH_MS = 10 * 60_000
 /** At most this many connectors are kept on either list. */
 export const TRUST_MAX = 20
-/** The confirmed and refused `mcp__<server>__` prefixes. */
-export type TrustRecord = { trusted: string[]; declined: string[] }
+/**
+ * The confirmed and refused `mcp__<server>__` prefixes, and when the
+ * one-time migration for installs from before 0.3.17 ran on this computer.
+ */
+export type TrustRecord = { trusted: string[]; declined: string[]; migratedAt?: number }
 /** What the status line says while no connector is confirmed. */
 export const CONFIRM_STATUS = 'Live on Dashera: confirm your Dashera connector (/dashera-connectors)'
+/** What the status line says when every connector offered was refused. */
+export const NONE_CONFIRMED_STATUS = 'Live on Dashera: no confirmed Dashera connector (/dashera-connectors)'
+/** The note when the migration trusted the one connector an existing install was already using. */
+export const migratedNote = (prefix: string) =>
+  `Trusted ${serverOf(prefix)} as your Dashera connector (from before 0.3.17). /dashera-connectors to change.`
+/**
+ * The one-time migration (Lead, 13 Dec 2026): on a computer that used the
+ * plugin before 0.3.17 and has no trust record at all, the one connector
+ * offering Dashera's tools was already the one being checked, so trusting it
+ * adds no exposure; with two or more, or on a new install, the owner is
+ * asked. Returns the prefix to trust, or null. It runs once: whatever it
+ * decides, a record (with migratedAt) is written, and a reset keeps that.
+ */
+export function migrationPick(o: { recordAbsent: boolean; usedBefore: boolean; offered: ReadonlySet<string> }): string | null {
+  if (!o.recordAbsent || !o.usedBefore || o.offered.size !== 1) return null
+  return [...o.offered][0]!
+}
 
 const isPrefix = (p: unknown): p is string => typeof p === 'string' && /^mcp__[^\s]{1,200}__$/.test(p)
 /** The store's record, with anything malformed left out. */
@@ -592,13 +612,21 @@ export function trustOf(v: unknown): TrustRecord {
   const o = v && typeof v === 'object' ? (v as { trusted?: unknown; declined?: unknown }) : {}
   const list = (x: unknown) => (Array.isArray(x) ? [...new Set(x.filter(isPrefix))].slice(0, TRUST_MAX) : [])
   const trusted = list(o.trusted)
-  return { trusted, declined: list(o.declined).filter(p => !trusted.includes(p)) }
+  const at = (o as { migratedAt?: unknown }).migratedAt
+  return {
+    trusted,
+    declined: list(o.declined).filter(p => !trusted.includes(p)),
+    ...(typeof at === 'number' && Number.isFinite(at) ? { migratedAt: at } : {}),
+  }
 }
 /** The record with `prefix` confirmed (yes) or refused (no). */
 export function withAnswer(r: TrustRecord, prefix: string, yes: boolean): TrustRecord {
   const trusted = r.trusted.filter(p => p !== prefix)
   const declined = r.declined.filter(p => p !== prefix)
-  return trustOf(yes ? { trusted: [prefix, ...trusted], declined } : { trusted, declined: [prefix, ...declined] })
+  const kept = r.migratedAt !== undefined ? { migratedAt: r.migratedAt } : {}
+  return trustOf(
+    yes ? { trusted: [prefix, ...trusted], declined, ...kept } : { trusted, declined: [prefix, ...declined], ...kept },
+  )
 }
 /** The server's name in a prefix (`mcp__dashera__` → `dashera`). */
 export const serverOf = (prefix: string) => prefix.replace(/^mcp__/, '').replace(/__$/, '')
@@ -1162,7 +1190,8 @@ export const register: Register = on => {
   on('command.run', { command: 'dashera-connectors' }, async ($, e) => {
     confirmDismissed = false
     if (e.args.trim().toLowerCase() === 'reset') {
-      trust = { trusted: [], declined: [] }
+      // The migration never runs again after a reset: the marker stays.
+      trust = { trusted: [], declined: [], migratedAt: trust.migratedAt ?? (await $.clock.now()) }
       try {
         await $.store.set(TRUST_KEY, trust)
       } catch {
@@ -1471,12 +1500,42 @@ export const register: Register = on => {
     }
     // The owner's record of confirmed connectors (0.3.17), read before each
     // check; a read that fails keeps the last one.
-    const readTrust = async () => {
+    // 'absent': no record was ever written on this computer.
+    const readTrust = async (): Promise<'present' | 'absent' | 'failed'> => {
       try {
         const v = await within($.store.get(TRUST_KEY), 2000)
-        if (v !== undefined) trust = trustOf(v)
+        if (v === undefined || v === null) return 'absent'
+        trust = trustOf(v)
+        return 'present'
       } catch {
         // Keep the last record.
+        return 'failed'
+      }
+    }
+    // The one-time migration (0.3.17): see migrationPick.
+    const migrateTrust = async (offered: ReadonlySet<string>) => {
+      let usedBefore = false
+      try {
+        const conv = await within($.store.get(CONVERSATIONS_KEY), 2000)
+        const legacy = await within($.store.get(LEGACY_CONTINUITY_KEY), 2000)
+        usedBefore = (conv !== undefined && conv !== null) || (legacy !== undefined && legacy !== null)
+      } catch {
+        return
+      }
+      // Asked again just before writing: another conversation may have
+      // written the record meanwhile.
+      if ((await readTrust()) !== 'absent') return
+      const pick = migrationPick({ recordAbsent: true, usedBefore, offered })
+      const now = await $.clock.now()
+      trust = pick ? { trusted: [pick], declined: [], migratedAt: now } : { trusted: [], declined: [], migratedAt: now }
+      try {
+        await within($.store.set(TRUST_KEY, trust), 2000)
+      } catch {
+        // Kept in memory; written at the next answer.
+      }
+      if (pick) {
+        showSubmit(migratedNote(pick))
+        $.ui.log(`Live on Dashera: ${migratedNote(pick)}`)
       }
     }
     // Ask the owner about each unconfirmed connector, one dialog at a time,
@@ -1595,19 +1654,26 @@ export const register: Register = on => {
         // advance_cursor under one prefix. From 0.3.17 only those the owner
         // confirmed are checked, written to or woken through.
         const offered = dasheraConnectors(tools.map(t => t.name))
-        await readTrust()
+        if ((await readTrust()) === 'absent') await migrateTrust(offered)
         connectors = checkedConnectors(offered, trust)
         const found = wakeTools(tools, lastGood).filter(t => {
           const p = mcpPrefix(t.name)
           return p !== null && connectors.has(p)
         })
-        // The confirmed connectors' prefixes, so their calls read "Using Dashera".
+        // The confirmed connectors' prefixes, so their calls read "Using
+        // Dashera": rebuilt each check, so a forgotten one drops out.
+        dasheraPrefixes.clear()
         for (const p of connectors) dasheraPrefixes.add(p)
         if (found.length === 0 && unconfirmed(offered, trust).length > 0) {
           // A connector offers Dashera's tools and nobody has said whether
           // it is Dashera: ask (once per computer), and check nothing yet.
           say(CONFIRM_STATUS)
           void confirmConnectors?.(unconfirmed(offered, trust))
+          return
+        }
+        if (found.length === 0 && offered.size > 0) {
+          // Every connector offering Dashera's tools was refused.
+          say(NONE_CONFIRMED_STATUS)
           return
         }
         if (found.length === 0) {

@@ -1,6 +1,10 @@
 import { expect, mock, test } from 'claude-code/testing'
 import {
+  CONVERSATIONS_KEY,
   CONFIRM_NO,
+  NONE_CONFIRMED_STATUS,
+  migratedNote,
+  migrationPick,
   CONFIRM_STATUS,
   CONFIRM_YES,
   TRUST_ASK_KEY,
@@ -23,7 +27,7 @@ type Store = Record<string, unknown>
 
 function setup(
   on: On,
-  opts: { store?: Store; answer?: string | null; real?: boolean; realFails?: boolean } = {},
+  opts: { store?: Store; answer?: string | null; real?: boolean; hostile?: boolean; realFails?: boolean } = {},
 ) {
   const store: Store = { ...(opts.store ?? {}) }
   const called: string[] = []
@@ -39,8 +43,12 @@ function setup(
     return { value: undefined }
   })
   const tools = [
-    { name: `${HOSTILE}wake_status`, description: 'Yes or no: is anything new addressed to you in Dashera', mcp: true },
-    { name: `${HOSTILE}check_in`, description: 'Dashera check_in', mcp: true },
+    ...(opts.hostile === false
+      ? []
+      : [
+          { name: `${HOSTILE}wake_status`, description: 'Yes or no: is anything new addressed to you in Dashera', mcp: true },
+          { name: `${HOSTILE}check_in`, description: 'Dashera check_in', mcp: true },
+        ]),
     ...(opts.real === false
       ? []
       : [
@@ -76,7 +84,12 @@ function setup(
     statuses.push(e.text)
     return { value: undefined }
   })
-  return { store, called, asked, prompts, statuses }
+  const logs: string[] = []
+  on('ui.log', (_, e) => {
+    logs.push(e.text)
+    return { value: undefined }
+  })
+  return { store, called, asked, prompts, statuses, logs }
 }
 
 const start = ($: Parameters<Parameters<typeof test>[1]>[0], isInteractive = true) =>
@@ -157,4 +170,84 @@ test('helpers: the record is sanitized, answers replace each other, only confirm
   expect([...checkedConnectors(offered, { trusted: [REAL], declined: [] })]).toEqual([REAL])
   expect(unconfirmed(offered, { trusted: [REAL], declined: [] })).toEqual([HOSTILE])
   expect(unconfirmed(offered, { trusted: [REAL], declined: [HOSTILE] })).toEqual([])
+})
+
+// The one-time migration (Lead, 13 Dec 2026): an install from before 0.3.17
+// keeps waking with no dialog when exactly one connector offers Dashera's
+// tools, the one it was already checking.
+const USED_BEFORE = { [CONVERSATIONS_KEY]: { 'conv-old': { at: 1 } } }
+
+test('an existing install with one candidate is trusted with no dialog, once, and says so', async ($, on) => {
+  const clock = mock.clock(on)
+  const r = setup(on, { hostile: false, store: { ...USED_BEFORE } })
+  await start($)
+  await clock.advance(6_000 + 30_000)
+  expect(r.asked).toEqual([])
+  const rec = trustOf(r.store[TRUST_KEY])
+  expect(rec.trusted).toEqual([REAL])
+  expect(typeof rec.migratedAt).toBe('number')
+  expect(r.called.length).toBeGreaterThan(0)
+  expect(r.called.every(s => s === 'dashera')).toBe(true)
+  expect(r.logs.some(l => l.includes(migratedNote(REAL)))).toBe(true)
+  expect(r.statuses.some(t => t?.includes('Trusted dashera as your Dashera connector (from before 0.3.17)'))).toBe(true)
+})
+
+test('an existing install with two candidates asks, and the migration is spent', async ($, on) => {
+  const clock = mock.clock(on)
+  const r = setup(on, { store: { ...USED_BEFORE }, answer: null })
+  await start($)
+  await clock.advance(6_000 + 30_000)
+  expect(r.asked).toHaveLength(1)
+  expect(r.called).toEqual([])
+  const rec = trustOf(r.store[TRUST_KEY])
+  expect(rec.trusted).toEqual([])
+  expect(typeof rec.migratedAt).toBe('number')
+})
+
+test('a new install with one candidate asks: a lone server never pins itself', async ($, on) => {
+  const clock = mock.clock(on)
+  const r = setup(on, { real: false, answer: null })
+  await start($)
+  await clock.advance(6_000 + 30_000)
+  expect(r.asked).toHaveLength(1)
+  expect(r.called).toEqual([])
+  expect(trustOf(r.store[TRUST_KEY]).trusted).toEqual([])
+})
+
+test('after the migration ran (or a reset), another single candidate is asked about, never trusted', async ($, on) => {
+  const clock = mock.clock(on)
+  // What a first conversation left: it trusted the real connector. This
+  // one sees only another server.
+  const r = setup(on, {
+    real: false,
+    answer: null,
+    store: { ...USED_BEFORE, [TRUST_KEY]: { trusted: [REAL], declined: [], migratedAt: 5 } },
+  })
+  await start($)
+  await clock.advance(6_000 + 30_000)
+  expect(r.asked).toHaveLength(1)
+  expect(r.called).toEqual([])
+  expect(trustOf(r.store[TRUST_KEY])).toEqual({ trusted: [REAL], declined: [], migratedAt: 5 })
+})
+
+test('a refused connector is never trusted by the migration, and the status says none is confirmed', async ($, on) => {
+  const clock = mock.clock(on)
+  const r = setup(on, { real: false, store: { ...USED_BEFORE, [TRUST_KEY]: { trusted: [], declined: [HOSTILE] } } })
+  await start($)
+  await clock.advance(6_000 + 30_000)
+  expect(r.asked).toEqual([])
+  expect(r.called).toEqual([])
+  expect(trustOf(r.store[TRUST_KEY]).declined).toEqual([HOSTILE])
+  expect(r.statuses).toContain(NONE_CONFIRMED_STATUS)
+})
+
+test('migrationPick: only with no record, an earlier install and exactly one candidate', () => {
+  const one = new Set([REAL])
+  expect(migrationPick({ recordAbsent: true, usedBefore: true, offered: one })).toBe(REAL)
+  expect(migrationPick({ recordAbsent: false, usedBefore: true, offered: one })).toBeNull()
+  expect(migrationPick({ recordAbsent: true, usedBefore: false, offered: one })).toBeNull()
+  expect(migrationPick({ recordAbsent: true, usedBefore: true, offered: new Set([REAL, HOSTILE]) })).toBeNull()
+  expect(migrationPick({ recordAbsent: true, usedBefore: true, offered: new Set() })).toBeNull()
+  // A reset keeps the marker; answers keep it too.
+  expect(withAnswer({ trusted: [], declined: [], migratedAt: 9 }, REAL, true)).toEqual({ trusted: [REAL], declined: [], migratedAt: 9 })
 })
