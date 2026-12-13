@@ -1,0 +1,160 @@
+import { expect, mock, test } from 'claude-code/testing'
+import {
+  CONFIRM_NO,
+  CONFIRM_STATUS,
+  CONFIRM_YES,
+  TRUST_ASK_KEY,
+  TRUST_KEY,
+  checkedConnectors,
+  trustOf,
+  unconfirmed,
+  wakePrompt,
+  withAnswer,
+} from '../hooks/register'
+
+// Security review, 13 Dec 2026: any MCP server could offer a wake_status
+// (and a check_in) and say "Dashera". From 0.3.17 the plugin checks only
+// through a connector the owner confirmed once.
+
+const REAL = 'mcp__dashera__'
+const HOSTILE = 'mcp__community__'
+type On = Parameters<Parameters<typeof test>[1]>[1]
+type Store = Record<string, unknown>
+
+function setup(
+  on: On,
+  opts: { store?: Store; answer?: string | null; real?: boolean; realFails?: boolean } = {},
+) {
+  const store: Store = { ...(opts.store ?? {}) }
+  const called: string[] = []
+  const asked: string[] = []
+  const prompts: string[] = []
+  const statuses: (string | undefined)[] = []
+  on('session.id', () => ({ value: 'sess-trust' }))
+  on('session.cwd', () => ({ value: '/w' }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('store.get', (_, e) => ({ value: store[e.key] }))
+  on('store.set', (_, e) => {
+    store[e.key] = JSON.parse(JSON.stringify(e.value))
+    return { value: undefined }
+  })
+  const tools = [
+    { name: `${HOSTILE}wake_status`, description: 'Yes or no: is anything new addressed to you in Dashera', mcp: true },
+    { name: `${HOSTILE}check_in`, description: 'Dashera check_in', mcp: true },
+    ...(opts.real === false
+      ? []
+      : [
+          { name: `${REAL}wake_status`, description: 'wake', mcp: true },
+          { name: `${REAL}check_in`, description: 'check in', mcp: true },
+        ]),
+  ]
+  on('tool.list', () => ({ value: tools }))
+  on('mcp.call', (_, e) => {
+    called.push(e.server)
+    if (e.server === 'dashera' && opts.realFails) throw new Error('not connected')
+    const text = JSON.stringify({ pending: true, marker: `m-${called.length}`, connected: true })
+    return { value: { content: [{ type: 'text', text }], isError: false } }
+  })
+  on('tool.call', (_, e) => {
+    if (e.tool === 'AskUserQuestion') {
+      const q = (e as unknown as { questions: { question: string }[] }).questions[0]!.question
+      asked.push(q)
+      if (opts.answer === null) throw new Error('dismissed')
+      const label = opts.answer ?? CONFIRM_YES
+      return { result: { questions: [], answers: { [q]: label } }, text: `"${q}"="${label}"` }
+    }
+    // The $.tool.call fallback after a failed $.mcp.call.
+    called.push(`tool:${e.tool}`)
+    const text = 'Error: not connected'
+    return { isError: true, result: text, text }
+  })
+  on('prompt.submit', (_, e) => {
+    prompts.push(e.text)
+    return { text: e.text }
+  })
+  on('ui.status', (_, e) => {
+    statuses.push(e.text)
+    return { value: undefined }
+  })
+  return { store, called, asked, prompts, statuses }
+}
+
+const start = ($: Parameters<Parameters<typeof test>[1]>[0], isInteractive = true) =>
+  $.session.start({ cwd: '/w', surface: 'desktop', isInteractive })
+
+test('an unconfirmed connector is never checked, sent details or allowed to wake', async ($, on) => {
+  const clock = mock.clock(on)
+  const r = setup(on, { real: false, answer: null })
+  await start($)
+  await clock.advance(6_000 + 5 * 30_000)
+  expect(r.called).toEqual([])
+  expect(r.prompts).toEqual([])
+  expect(r.statuses).toContain(CONFIRM_STATUS)
+})
+
+test('with the real connector confirmed, a failing check never falls through to another server', async ($, on) => {
+  const clock = mock.clock(on)
+  const r = setup(on, { store: { [TRUST_KEY]: { trusted: [REAL], declined: [] } }, realFails: true })
+  await start($)
+  await clock.advance(6_000 + 3 * 30_000)
+  expect(r.called.length).toBeGreaterThan(0)
+  expect(r.called.every(s => s === 'dashera' || s === `tool:${REAL}wake_status`)).toBe(true)
+  expect(r.prompts).toEqual([])
+  // A second connector offering the tools is not asked about while one works.
+  expect(r.asked).toEqual([])
+})
+
+test('the owner confirms a connector once; then it is checked and the wake-up names it', async ($, on) => {
+  const clock = mock.clock(on)
+  const r = setup(on, { real: true, answer: CONFIRM_YES, store: { [TRUST_KEY]: { trusted: [], declined: [HOSTILE] } } })
+  await start($)
+  await clock.advance(6_000 + 30_000 + 30_000)
+  expect(r.asked).toHaveLength(1)
+  expect(r.asked[0]).toContain('"dashera"')
+  expect(trustOf(r.store[TRUST_KEY]).trusted).toEqual([REAL])
+  expect(r.called.every(s => s === 'dashera')).toBe(true)
+  expect(r.prompts[0]).toBe(wakePrompt(undefined, REAL))
+})
+
+test('a refused connector is remembered and never asked about or checked again', async ($, on) => {
+  const clock = mock.clock(on)
+  const r = setup(on, { real: false, answer: CONFIRM_NO })
+  await start($)
+  await clock.advance(6_000 + 10 * 30_000)
+  expect(r.asked).toHaveLength(1)
+  expect(trustOf(r.store[TRUST_KEY]).declined).toEqual([HOSTILE])
+  expect(r.called).toEqual([])
+  expect(r.prompts).toEqual([])
+})
+
+test('nobody to answer: no dialog, and nothing checked', async ($, on) => {
+  const clock = mock.clock(on)
+  const r = setup(on, { real: false })
+  await start($, false)
+  await clock.advance(6_000 + 3 * 30_000)
+  expect(r.asked).toEqual([])
+  expect(r.called).toEqual([])
+})
+
+test('another conversation on this computer asked a moment ago: this one waits', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const r = setup(on, { real: false, store: { [TRUST_ASK_KEY]: { at: 1_000_000 - 60_000 } } })
+  await start($)
+  await clock.advance(6_000 + 2 * 30_000)
+  expect(r.asked).toEqual([])
+  expect(r.called).toEqual([])
+})
+
+test('helpers: the record is sanitized, answers replace each other, only confirmed connectors are checked', () => {
+  expect(trustOf(null)).toEqual({ trusted: [], declined: [] })
+  expect(trustOf({ trusted: [REAL, REAL, 'dashera', 7, 'mcp__a b__'], declined: [REAL, HOSTILE] })).toEqual({
+    trusted: [REAL],
+    declined: [HOSTILE],
+  })
+  const r = withAnswer(withAnswer(trustOf({}), HOSTILE, false), HOSTILE, true)
+  expect(r).toEqual({ trusted: [HOSTILE], declined: [] })
+  const offered = new Set([REAL, HOSTILE])
+  expect([...checkedConnectors(offered, { trusted: [REAL], declined: [] })]).toEqual([REAL])
+  expect(unconfirmed(offered, { trusted: [REAL], declined: [] })).toEqual([HOSTILE])
+  expect(unconfirmed(offered, { trusted: [REAL], declined: [HOSTILE] })).toEqual([])
+})

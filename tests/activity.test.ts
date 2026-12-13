@@ -2,6 +2,7 @@ import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
 import { POLL_MS, ACTIVITY_LABELS, activityLabel, mcpPrefix } from '../hooks/register'
+import { trustDashera, withCheckIn } from './trust'
 
 // 0.3.7 (Julian, 13 Nov 2026): while a turn runs, the checks already running
 // carry the KIND of the latest tool call as one fixed label (`activity`) and
@@ -20,7 +21,8 @@ async function live($: Engine, on: On, opts: { description?: string } = {}) {
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: 'sess-activity' }))
   on('session.cwd', () => ({ value: '/w' }))
-  on('tool.list', () => ({ value: [{ name: TOOL, description: opts.description ?? DESCRIPTION, mcp: true }] }))
+  on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description: opts.description ?? DESCRIPTION, mcp: true }]) }))
+  trustDashera(on)
   on('tool.call', (_, e) => {
     if (e.tool === TOOL) {
       calls.push({ ...(e as unknown as Args) })

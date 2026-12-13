@@ -9,6 +9,7 @@ import { POLL_MS,
   titleToSend,
   transcriptPath,
 } from '../hooks/register'
+import { trustDashera, withCheckIn } from './trust'
 
 // Rename sync (0.2.14, Julian, 7 Nov 2026): renaming this conversation
 // renames its Dashera session, and a name the owner gives the session in
@@ -90,7 +91,8 @@ test('sends a changed title with the check, reading the tail at most once a minu
     reads.push([...e.argv])
     return { value: { exitCode: 0, stdout: tail, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
-  on('tool.list', () => ({ value: [{ name: TOOL, description: 'Dashera wake' }] }))
+  on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description: 'Dashera wake' }]) }))
+  trustDashera(on)
   on('tool.call', { tool: TOOL }, (_, e) => {
     checks.push({ ...(e as unknown as Record<string, unknown>) })
     const text = JSON.stringify({
@@ -151,7 +153,8 @@ test('puts a name the owner gave in Dashera on this conversation at the next pro
       isStderrTruncated: false,
     },
   }))
-  on('tool.list', () => ({ value: [{ name: TOOL, description: 'Dashera wake' }] }))
+  on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description: 'Dashera wake' }]) }))
+  trustDashera(on)
   on('tool.call', { tool: TOOL }, () => {
     const text = JSON.stringify(answer)
     return { result: [{ type: 'text', text }], text }

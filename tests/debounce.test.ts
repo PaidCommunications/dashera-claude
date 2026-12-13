@@ -2,6 +2,7 @@ import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
 import { POLL_MS, MIN_GAP_MS, WAKE_DEBOUNCE_MS, wakePrompt } from '../hooks/register'
+import { trustDashera, withCheckIn } from './trust'
 
 // 0.3.2 (11 Nov 2026): one wake-up per burst. The first new addressed item
 // starts a 20-second wait; everything in it gets one wake-up. Since 0.3.4 the
@@ -14,7 +15,7 @@ type Answer = { pending: boolean; marker: string | null; organizations?: string[
 const ORG_A = '0b6f4a1e-6d2c-4c1b-9f43-2a7d8e5b1c01'
 const ORG_B = '7c9e2d44-1a3b-4e5f-8a6b-9c0d1e2f3a4b'
 const EXAMPLE = { organizations: ['Example Org'], organizationIds: [ORG_A] }
-const WAKE_A = wakePrompt([ORG_A])
+const WAKE_A = wakePrompt([ORG_A], 'mcp__dashera__')
 
 async function live($: Engine, on: On) {
   const clock = mock.clock(on)
@@ -23,7 +24,8 @@ async function live($: Engine, on: On) {
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: 'sess-burst' }))
   on('session.cwd', () => ({ value: '/w' }))
-  on('tool.list', () => ({ value: [{ name: TOOL, description: 'Dashera wake', mcp: true }] }))
+  on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description: 'Dashera wake', mcp: true }]) }))
+  trustDashera(on)
   on('tool.call', { tool: TOOL }, () => {
     const text = JSON.stringify({ ...state.answer, session: { code: 'S-B0057A', name: null }, pollSeconds: 15 })
     return { result: [{ type: 'text', text }], text }
@@ -80,7 +82,7 @@ test('one wake-up names every organization the burst touched, by id', async ($, 
   state.answer = { pending: true, marker: 'o2', organizations: ['Example Org', 'Other Org'], organizationIds: [ORG_A, ORG_B] }
   await clock.advance(POLL_MS + WAKE_DEBOUNCE_MS)
   expect(prompts).toEqual([
-    `New activity in Dashera (organization ids ${ORG_A}, ${ORG_B}). Run check_in with brief: true in each, passing its id as organization.`,
+    `New activity in Dashera (organization ids ${ORG_A}, ${ORG_B}). Run check_in with brief: true in each, passing its id as organization. Use the mcp__dashera__check_in tool.`,
   ])
   expect(prompts[0]).not.toContain('Example Org')
   expect(prompts[0]).not.toContain('Other Org')

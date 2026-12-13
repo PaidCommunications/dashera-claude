@@ -2,6 +2,7 @@ import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
 import { POLL_MS, STUCK_TURN_MS, turnStartedAtToSend, wakePrompt } from '../hooks/register'
+import { trustDashera, withCheckIn } from './trust'
 
 // 0.3.6 (Who gets it receipts, 12 Nov 2026): the checks already running
 // carry the turn report: turnStartedAt while a main-loop turn runs, "none"
@@ -23,7 +24,8 @@ async function live($: Engine, on: On, opts: { description?: string } = {}) {
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: 'sess-turns' }))
   on('session.cwd', () => ({ value: '/w' }))
-  on('tool.list', () => ({ value: [{ name: TOOL, description: opts.description ?? DESCRIPTION, mcp: true }] }))
+  on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description: opts.description ?? DESCRIPTION, mcp: true }]) }))
+  trustDashera(on)
   on('tool.call', { tool: TOOL }, (_, e) => {
     calls.push({ ...(e as unknown as Args) })
     times.push(clock.now())
@@ -85,7 +87,7 @@ test("a wake-up whose prompt entered is reported once as deliveredMarker", async
   const { clock, state, calls, prompts, promptAt } = await live($, on)
   state.answer = { pending: true, marker: '0123456789abcdef' }
   await clock.advance(45_000)
-  expect(prompts).toEqual([wakePrompt()])
+  expect(prompts).toEqual([wakePrompt(undefined, 'mcp__dashera__')])
   state.answer = { pending: false, marker: null }
   await clock.advance(60_000)
   // Nothing before the prompt entered; the very next check; once.

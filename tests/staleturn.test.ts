@@ -2,6 +2,7 @@ import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
 import { POLL_MS, STUCK_NOTE, STUCK_TURN_MS, TURN_IDLE_MS, turnIsLive, wakePrompt } from '../hooks/register'
+import { trustDashera, withCheckIn } from './trust'
 
 // 0.3.8 (Wake test 3, 16 Nov 2026): after a clean app restart a task
 // notification was dequeued as a turn at 16:33:30Z, but the model ran only
@@ -23,7 +24,8 @@ async function live($: Engine, on: On, opts: { queue?: () => boolean } = {}) {
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: 'sess-stale' }))
   on('session.cwd', () => ({ value: '/w' }))
-  on('tool.list', () => ({ value: [{ name: TOOL, description: DESCRIPTION, mcp: true }] }))
+  on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description: DESCRIPTION, mcp: true }]) }))
+  trustDashera(on)
   on('tool.call', (_, e) => {
     if (e.tool === TOOL) {
       calls.push({ ...(e as unknown as Args) })
@@ -66,7 +68,7 @@ test('a turn that started and never ran: the wake-up goes after 5 idle minutes, 
   await r.clock.advance(TURN_IDLE_MS - 30_000)
   expect(r.prompts).toHaveLength(0)
   await r.clock.advance(60_000)
-  expect(r.prompts).toEqual([wakePrompt()])
+  expect(r.prompts).toEqual([wakePrompt(undefined, 'mcp__dashera__')])
   expect(r.statuses.some(s => s.includes(STUCK_NOTE))).toBe(true)
   expect(r.statuses.some(s => s.includes('a turn looked stuck; wake-up'))).toBe(true)
 })
@@ -82,7 +84,7 @@ test('a new turn after the idle gap clears the stale one', async ($, on) => {
   // The session is idle now: a wake-up goes at once.
   r.state.answer = { pending: true, marker: 'w2' }
   await r.clock.advance(45_000)
-  expect(r.prompts).toEqual([wakePrompt()])
+  expect(r.prompts).toEqual([wakePrompt(undefined, 'mcp__dashera__')])
 })
 
 test('a turn with recent tool calls still holds the wake-up', async ($, on) => {
@@ -96,7 +98,7 @@ test('a turn with recent tool calls still holds the wake-up', async ($, on) => {
   expect(r.prompts).toHaveLength(0)
   await $.turn.complete(done('busy-1'))
   await r.clock.advance(20_000)
-  expect(r.prompts).toEqual([wakePrompt()])
+  expect(r.prompts).toEqual([wakePrompt(undefined, 'mcp__dashera__')])
 })
 
 test('turnStartedAt is not reported for a stale turn', async ($, on) => {
@@ -120,14 +122,14 @@ test('a wake-up queued behind a long command is marked delivered when its turn s
   r.state.answer = { pending: true, marker: 'w4' }
   // One command runs past 5 minutes: the wake-up goes and the engine queues it.
   await r.clock.advance(TURN_IDLE_MS + 60_000)
-  expect(r.prompts).toEqual([wakePrompt()])
+  expect(r.prompts).toEqual([wakePrompt(undefined, 'mcp__dashera__')])
   r.state.answer = { pending: false, marker: null }
   await r.clock.advance(60_000)
   expect(r.calls.every(c => c.deliveredMarker === undefined)).toBe(true)
   // The command and its turn end; the queued prompt's turn starts.
   queue = false
   await $.turn.complete(done('long-1'))
-  await $.turn.start({ text: wakePrompt(), turnId: 'wake-1' })
+  await $.turn.start({ text: wakePrompt(undefined, 'mcp__dashera__'), turnId: 'wake-1' })
   await r.clock.advance(POLL_MS)
   expect(r.calls.filter(c => c.deliveredMarker === 'w4')).toHaveLength(1)
 })
@@ -137,11 +139,11 @@ test('past a stale turn, a submit that answers at once still waits for its own t
   await $.turn.start({ text: 'long build', turnId: 'long-2' })
   r.state.answer = { pending: true, marker: 'w5' }
   await r.clock.advance(TURN_IDLE_MS + 60_000)
-  expect(r.prompts).toEqual([wakePrompt()])
+  expect(r.prompts).toEqual([wakePrompt(undefined, 'mcp__dashera__')])
   r.state.answer = { pending: false, marker: null }
   await r.clock.advance(30_000)
   expect(r.calls.every(c => c.deliveredMarker === undefined)).toBe(true)
-  await $.turn.start({ text: wakePrompt(), turnId: 'wake-2' })
+  await $.turn.start({ text: wakePrompt(undefined, 'mcp__dashera__'), turnId: 'wake-2' })
   await r.clock.advance(POLL_MS)
   expect(r.calls.filter(c => c.deliveredMarker === 'w5')).toHaveLength(1)
 })

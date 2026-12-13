@@ -1,5 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import { POLL_MS, notConnectedNote, STAND_DOWN_RECHECK_MS, STAND_DOWN_STATUS, wakePrompt } from '../hooks/register'
+import { trustDashera, withCheckIn } from './trust'
 
 // 0.3.5 (HG task 17215051, 12 Nov 2026): a copy Dashera tells to stand down
 // stops checking; an unconnected conversation's agent hears it once, after
@@ -11,7 +12,8 @@ const setup = (on: Parameters<Parameters<typeof test>[1]>[1]) => {
   on('session.id', () => ({ value: 'sess-test' }))
   on('session.cwd', () => ({ value: '/w' }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('tool.list', () => ({ value: [{ name: TOOL, description: 'wake' }] }))
+  on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description: 'wake' }]) }))
+  trustDashera(on)
 }
 
 test('standDown: stops checking, says so once, asks every 10 minutes, and comes back when alone', async ($, on) => {
@@ -61,7 +63,7 @@ test('standDown: stops checking, says so once, asks every 10 minutes, and comes 
   const resumedAt = checks
   await clock.advance(3 * POLL_MS)
   expect(checks).toBeGreaterThanOrEqual(resumedAt + 3)
-  expect(prompts).toEqual([wakePrompt()])
+  expect(prompts).toEqual([wakePrompt(undefined, 'mcp__dashera__')])
 })
 
 test('standDown drops a wake-up this copy was waiting to send', async ($, on) => {

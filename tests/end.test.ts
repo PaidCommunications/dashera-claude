@@ -1,6 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import { POLL_MS, ENDED_STATUS } from '../hooks/register'
 import { PLUGIN_VERSION } from '../hooks/version'
+import { trustDashera, withCheckIn } from './trust'
 
 // 0.2.15 (Julian, 7 Nov 2026): every check carries the plugin's version, and
 // a conversation whose live session was ended stops checking until its next
@@ -12,13 +13,14 @@ const setup = (on: Parameters<Parameters<typeof test>[1]>[1]) => {
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: 'sess-end' }))
   on('session.cwd', () => ({ value: '/w' }))
-  on('tool.list', () => ({ value: [{ name: TOOL, description: 'Dashera wake' }] }))
+  on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description: 'Dashera wake' }]) }))
+  trustDashera(on)
   on('classic.UserPromptSubmit', () => ({}))
 }
 
 test('the version is a plain dotted number', () => {
   expect(PLUGIN_VERSION).toMatch(/^\d+\.\d+\.\d+$/)
-  expect(PLUGIN_VERSION).toBe('0.3.16')
+  expect(PLUGIN_VERSION).toBe('0.3.17')
 })
 
 test('sends its own version with every check, beside the conversation id', async ($, on) => {
