@@ -1514,6 +1514,10 @@ export const register: Register = on => {
     }
     // The one-time migration (0.3.17): see migrationPick.
     const migrateTrust = async (offered: ReadonlySet<string>) => {
+      // A conversation with no Dashera tools (another folder, a connector
+      // still connecting) decides nothing: the record stays absent and the
+      // next check or conversation tries again.
+      if (offered.size === 0) return
       let usedBefore = false
       try {
         const conv = await within($.store.get(CONVERSATIONS_KEY), 2000)

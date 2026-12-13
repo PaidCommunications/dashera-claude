@@ -251,3 +251,43 @@ test('migrationPick: only with no record, an earlier install and exactly one can
   // A reset keeps the marker; answers keep it too.
   expect(withAnswer({ trusted: [], declined: [], migratedAt: 9 }, REAL, true)).toEqual({ trusted: [REAL], declined: [], migratedAt: 9 })
 })
+
+test('a check that sees no Dashera tools writes nothing; a later one with one connector migrates', async ($, on) => {
+  const clock = mock.clock(on)
+  const store: Store = { ...USED_BEFORE }
+  const called: string[] = []
+  const asked: string[] = []
+  let offered: { name: string; description: string; mcp: boolean }[] = []
+  on('session.id', () => ({ value: 'sess-late' }))
+  on('session.cwd', () => ({ value: '/w' }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('store.get', (_, e) => ({ value: store[e.key] }))
+  on('store.set', (_, e) => {
+    store[e.key] = JSON.parse(JSON.stringify(e.value))
+    return { value: undefined }
+  })
+  on('tool.list', () => ({ value: offered }))
+  on('mcp.call', (_, e) => {
+    called.push(e.server)
+    const text = JSON.stringify({ pending: false, marker: null, connected: true })
+    return { value: { content: [{ type: 'text', text }], isError: false } }
+  })
+  on('tool.call', (_, e) => {
+    if (e.tool === 'AskUserQuestion') asked.push('asked')
+    throw new Error('dismissed')
+  })
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.log', () => ({ value: undefined }))
+  await start($)
+  await clock.advance(6_000 + 2 * 30_000)
+  expect(store[TRUST_KEY]).toBeUndefined()
+  // The connector finishes connecting.
+  offered = [
+    { name: `${REAL}wake_status`, description: 'wake', mcp: true },
+    { name: `${REAL}check_in`, description: 'check in', mcp: true },
+  ]
+  await clock.advance(30_000)
+  expect(asked).toEqual([])
+  expect(trustOf(store[TRUST_KEY]).trusted).toEqual([REAL])
+  expect(called.length).toBeGreaterThan(0)
+})
