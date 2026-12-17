@@ -353,6 +353,121 @@ test('any compaction advances the epoch exactly once, even when both signals fir
   expect(r.prompts.filter(p => POINTER_SHAPE.test(p))).toEqual(['You are S-5A1E00, context new. Call resume_work.'])
 })
 
+/** Typed like a real one: the model is told it was stopped. */
+const stopped = (turnId: string) => ({ answer: '', durationMs: 1000, isAborted: true, turnId, reason: 'aborted' as const })
+const doneReports = (calls: { tool: string; args: Args }[]) =>
+  resumes(calls).filter(a => (a.compaction as Args | undefined)?.status === 'done')
+
+test('/dashera-compact interrupted, then a wake-up: the wake-up cannot compact', async ($, on) => {
+  const r = await live($, on)
+  await $.command.run({ command: 'dashera-compact', args: '', origin: owner } as never)
+  await r.clock.advance(1_000)
+  await $.turn.start({ text: COMPACT_REQUEST_PROMPT, turnId: 'i1' })
+  await $.turn.complete(stopped('i1') as never)
+  await r.clock.advance(5_000)
+  await $.prompt.submit({ text: 'New activity in Dashera.', origin: { kind: 'plugin', name: 'dashera' } } as never)
+  await $.turn.start({ text: 'New activity in Dashera.', turnId: 'i2' })
+  await $.tool.call({ tool: `${D}checkpoint_work`, compactAfter: true, operationKey: 'op-i2', expectedVersion: 2 } as never)
+  await $.turn.complete(done('i2'))
+  await r.clock.advance(5_000)
+  expect(r.compacts).toEqual([])
+  expect(resumes(r.calls).at(-1)).toMatchObject({ compaction: { id: COMP, status: 'vetoed' } })
+})
+
+test("/dashera-compact waiting behind a wake-up's turn authorizes its own turn only", async ($, on) => {
+  const r = await live($, on)
+  await $.turn.start({ text: 'New activity in Dashera.', turnId: 'q1' })
+  await $.command.run({ command: 'dashera-compact', args: '', origin: owner } as never)
+  await r.clock.advance(1_000)
+  await $.tool.call({ tool: `${D}checkpoint_work`, compactAfter: true, operationKey: 'op-q1', expectedVersion: 2 } as never)
+  await $.turn.complete(done('q1'))
+  await r.clock.advance(5_000)
+  expect(r.compacts).toEqual([])
+  // Another agent's message with the same words is not the command's turn.
+  await $.prompt.submit({ text: COMPACT_REQUEST_PROMPT, origin: { kind: 'peer' } } as never)
+  const other = '5e0c1d2a-0000-4000-8000-0000000000aa'
+  r.reply({ text: confirmed().replaceAll(COMP, other) })
+  await $.turn.start({ text: COMPACT_REQUEST_PROMPT, turnId: 'q2' })
+  await $.tool.call({ tool: `${D}checkpoint_work`, compactAfter: true, operationKey: 'op-q2', expectedVersion: 2 } as never)
+  await $.turn.complete(done('q2'))
+  await r.clock.advance(5_000)
+  expect(r.compacts).toEqual([])
+  // Its own turn, however long it waited.
+  await r.clock.advance(20 * 60_000)
+  const mine = '5e0c1d2a-0000-4000-8000-0000000000bb'
+  r.reply({ text: confirmed().replaceAll(COMP, mine) })
+  await $.turn.start({ text: COMPACT_REQUEST_PROMPT, turnId: 'q3' })
+  await $.tool.call({ tool: `${D}checkpoint_work`, compactAfter: true, operationKey: 'op-q3', expectedVersion: 2 } as never)
+  await $.turn.complete(done('q3'))
+  await r.clock.advance(5_000)
+  expect(r.compacts).toHaveLength(1)
+  expect(doneReports(r.calls).map(a => (a.compaction as Args).id)).toEqual([mine])
+})
+
+test('stopped after the save: nothing compacts, and it is never left pending', async ($, on) => {
+  const r = await live($, on)
+  await $.prompt.submit({ text: 'save your context to Dashera and compact', origin: owner } as never)
+  await $.turn.start({ text: 'save your context to Dashera and compact', turnId: 's1' })
+  await $.tool.call({ tool: `${D}checkpoint_work`, compactAfter: true, operationKey: 'op-s1', expectedVersion: 2 } as never)
+  await $.turn.complete(stopped('s1') as never)
+  await r.clock.advance(5_000)
+  expect(r.compacts).toEqual([])
+  expect(resumes(r.calls)).toEqual([expect.objectContaining({ compaction: expect.objectContaining({ id: COMP, status: 'vetoed' }) })])
+  expect(r.statuses.some(s => s.includes('you stopped the turn'))).toBe(true)
+})
+
+test('SessionStart first, then the end of the compaction this plugin ran: done is reported once, with its id', async ($, on) => {
+  const r = await live($, on, {
+    compact: async () => {
+      await $.classic.SessionStart({ source: 'compact' } as never)
+      return undefined as never
+    },
+  })
+  await ownerSaves($, r, 'b1')
+  await r.clock.advance(5_000)
+  expect(resumes(r.calls).filter(a => a.newContext === true)).toHaveLength(1)
+  expect(doneReports(r.calls)).toHaveLength(1)
+  expect(doneReports(r.calls)[0]).toMatchObject({ compaction: { id: COMP, status: 'done' } })
+})
+
+test('a compaction that ends after ten minutes is reported done after all', async ($, on) => {
+  let end: () => void = () => undefined
+  const r = await live($, on, {
+    compact: () =>
+      new Promise(res => {
+        end = () => res({ messages: [{ role: 'user', text: 'summary', toolUses: [] }], tokensBefore: 512_000, tokensAfter: 130_000 } as never)
+      }),
+  })
+  await ownerSaves($, r, 'l1')
+  await r.clock.advance(11 * 60_000)
+  expect(resumes(r.calls).map(a => (a.compaction as Args).status)).toEqual(['unknown'])
+  end()
+  await r.clock.advance(5_000)
+  expect(resumes(r.calls).map(a => (a.compaction as Args).status)).toEqual(['unknown', 'done'])
+})
+
+test('two compactions inside two minutes are two, whichever signals each gives', async ($, on) => {
+  const r = await live($, on)
+  const run = () => $.session.compact({ instructions: 'x', messages: [{ role: 'user', text: 'long', toolUses: [] }] } as never)
+  await run()
+  await $.classic.SessionStart({ source: 'compact' } as never)
+  await r.clock.advance(20_000)
+  await run()
+  await $.classic.SessionStart({ source: 'compact' } as never)
+  await r.clock.advance(20_000)
+  const declared = () => resumes(r.calls).filter(a => a.newContext === true)
+  expect(new Set(declared().map(a => a.contextOperation)).size).toBe(2)
+  // Then the owner's own, still inside the two minutes: its id is reported.
+  await ownerSaves($, r, 'm1')
+  expect(new Set(declared().map(a => a.contextOperation)).size).toBe(3)
+  expect(doneReports(r.calls)).toHaveLength(1)
+  // One heard only from SessionStart, right after: the fallback still counts.
+  await $.classic.SessionStart({ source: 'compact' } as never)
+  await $.classic.SessionStart({ source: 'compact' } as never)
+  await r.clock.advance(5_000)
+  expect(new Set(declared().map(a => a.contextOperation)).size).toBe(4)
+})
+
 test('only SessionStart "compact" (no hook): the epoch still advances once', async ($, on) => {
   const r = await live($, on)
   await $.classic.SessionStart({ source: 'compact' } as never)

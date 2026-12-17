@@ -55,7 +55,7 @@ export const COMPACT_TIMEOUT_MS = 10 * 60_000
 export const BEFORE_COMPACT_MS = 6_000
 /** A compaction rejected because a turn ran is tried again at most this many turn ends. */
 export const COMPACT_TRIES = 3
-/** The two compaction signals within this of each other are one compaction. */
+/** SessionStart "compact" names a compaction that ended at most this long ago. */
 export const EPOCH_DEDUPE_MS = 2 * 60_000
 /** How many turns after a compaction the growth report samples. */
 export const GROWTH_TURNS = 5

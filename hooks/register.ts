@@ -1207,7 +1207,7 @@ export const register: Register = on => {
       if (running.size === 0) {
         runningSince = now
         activity = null
-        await memoryTurnStart?.()
+        memoryTurnStart?.(e.text)
         // A wake-up that waited in the engine's queue enters with this turn.
         if (queuedMarker) {
           deliveredPending = queuedMarker
@@ -1226,6 +1226,7 @@ export const register: Register = on => {
       checkSoon?.()
       // Session memory (0.4.0): after the turn has ended, never in it.
       ownerTurn = false
+      if (e.isAborted) memoryTurnStopped?.()
       $.clock.after(MEMORY_AFTER_TURN_MS, () => void memoryAfterTurn?.())
     }
     return next(e)
@@ -1236,7 +1237,12 @@ export const register: Register = on => {
     const c = e as { source?: string; transcript_path?: string }
     // Session memory (0.4.0): the fallback signal that a compaction
     // happened, where the session.compact hook didn't fire for it.
-    if (c.source === 'compact') void afterCompaction?.({ source: 'compact (session start)' })
+    if (c.source === 'compact') {
+      const now = await $.clock.now()
+      const known = unnamedCompactions.findIndex(x => x.endedAt === null || now - x.endedAt < EPOCH_DEDUPE_MS)
+      if (known >= 0) unnamedCompactions.splice(0, known + 1)
+      else void afterCompaction?.({ source: 'compact (session start)' })
+    }
     if (c.source === 'resume') {
       resumed = true
       if (typeof c.transcript_path === 'string' && c.transcript_path) resumedTranscript = c.transcript_path
@@ -1390,8 +1396,12 @@ export const register: Register = on => {
   // the latest compaction's report.
   let ownerTurn = false
   let nextTurnOwner = false
-  let commandArmedAt = Number.NEGATIVE_INFINITY
-  const COMMAND_ARM_MS = 10 * 60_000
+  // /dashera-compact authorizes one turn: the one its own fixed prompt
+  // starts. Nothing else that runs after it, and nothing once that turn ends.
+  let commandWaiting = false
+  // The last prompt since the latest turn came from neither the person nor
+  // this plugin: it can't pass for the command's.
+  let nextTurnForeign = false
   // The connector (prefix) and session code the save went through: a
   // session can have two Dashera connectors, and the one the poll uses may
   // not be the one the model saved through (Release 2e live test, 24 Nov).
@@ -1406,14 +1416,26 @@ export const register: Register = on => {
   let compacting = false
   const handledCompactions = new Set<string>()
   let epoch: number | null = null
-  let lastAdvanceAt = Number.NEGATIVE_INFINITY
+  // Each compaction of the main conversation, until SessionStart has named
+  // it too: one compaction gives both signals, two give them twice.
+  type Compaction = { endedAt: number | null }
+  const unnamedCompactions: Compaction[] = []
+  // The one this plugin is running: its hook and its own call both see it
+  // end, in either order, and it is reported once, with its id.
+  let ownCompaction: (Compaction & { checkpointId: string; end: (r: CompactResult) => Promise<void> }) | null = null
+  type CompactResult = { tokensBefore?: number; tokensAfter?: number }
+  const forget = (c: Compaction) => {
+    const i = unnamedCompactions.indexOf(c)
+    if (i >= 0) unnamedCompactions.splice(i, 1)
+  }
   let noticeBaseline: number | null = null
   let noticeLast: number | null = null
   let report: CompactionReport | null = null
   let sampling = false
-  let memoryTurnStart: (() => Promise<void>) | null = null
+  let memoryTurnStart: ((text: string) => void) | null = null
   let memoryAfterCall: ((e: { tool: string; agentId?: string }, next: unknown, r: unknown) => Promise<unknown>) | null = null
   let memoryAfterTurn: (() => Promise<void>) | null = null
+  let memoryTurnStopped: (() => void) | null = null
   let compactNow: (() => Promise<void>) | null = null
   // A save through another connector whose confirmation couldn't be read
   // (a timeout, an empty answer): tried again at the next turn ends.
@@ -1442,7 +1464,11 @@ export const register: Register = on => {
       sayAgain?.()
     }
     if ((e as { turnId?: string }).turnId !== undefined) ownerTurn = ownerTurn && owner ? true : owner
-    else nextTurnOwner = owner
+    else {
+      nextTurnOwner = owner
+      const from = (e as { origin?: { kind?: string; name?: string } }).origin
+      nextTurnForeign = !owner && !(from?.kind === 'plugin' && from.name === $.plugin.name)
+    }
     return next(e)
   }).catch(($, e, next) => next(e))
 
@@ -1451,7 +1477,7 @@ export const register: Register = on => {
     if (!isOwnerOrigin(e.origin)) return { text: 'Only the owner can run /dashera-compact.' }
     if (!sessionCode) return { text: 'This conversation is not a connected Dashera session, so there is nothing to save to. Nothing was compacted.' }
     if (pendingCompaction || compacting) return { text: 'A compaction is already waiting for this turn to end. Nothing new was started.' }
-    commandArmedAt = await $.clock.now()
+    commandWaiting = true
     submitCompactRequest?.()
     return { text: 'Saving this session to Dashera. It compacts when Dashera confirms the checkpoint and the turn ends.' }
   }).catch(() => ({ text: 'Dashera: /dashera-compact failed before it started. Nothing was compacted.' }))
@@ -1473,9 +1499,25 @@ export const register: Register = on => {
         // Nothing stops a compaction.
       }
     }
-    const r = await next(e)
-    if (e.agentId === undefined && e.trigger !== 'precompute' && !('skip' in r && r.skip !== undefined)) {
-      const done = r as { tokensBefore?: number; tokensAfter?: number }
+    if (e.agentId !== undefined || e.trigger === 'precompute') return next(e)
+    const own = e.trigger === 'plugin' && ownCompaction && e.instructions?.includes(ownCompaction.checkpointId) ? ownCompaction : null
+    const it: Compaction = own ?? { endedAt: null }
+    if (!own) unnamedCompactions.push(it)
+    let r: Awaited<ReturnType<typeof next>>
+    try {
+      r = await next(e)
+    } catch (err) {
+      forget(it)
+      throw err
+    }
+    if ('skip' in r && r.skip !== undefined) {
+      forget(it)
+      return r
+    }
+    const done = r as CompactResult
+    if (own) void own.end(done).catch(() => undefined)
+    else {
+      it.endedAt = await $.clock.now()
       void afterCompaction?.({ source: e.trigger, tokensBefore: done.tokensBefore, tokensAfter: done.tokensAfter }).catch(() => undefined)
     }
     return r
@@ -1498,7 +1540,16 @@ export const register: Register = on => {
     submitCompactRequest = () => {
       // Fixed text, no data: a turn that saves the checkpoint, once the
       // command has answered.
-      $.clock.after(250, () => void $.prompt.submit({ text: COMPACT_REQUEST_PROMPT }).catch(() => undefined))
+      $.clock.after(250, () =>
+        void $.prompt
+          .submit({ text: COMPACT_REQUEST_PROMPT })
+          .then(p => {
+            if ((p as { drop?: string }).drop !== undefined) commandWaiting = false
+          })
+          .catch(() => {
+            commandWaiting = false
+          }),
+      )
     }
     const later = <T,>(p: Promise<T>, ms: number): Promise<T | 'timeout'> =>
       Promise.race([p, new Promise<'timeout'>(r => void $.clock.after(ms, () => r('timeout')))])
@@ -1608,15 +1659,11 @@ export const register: Register = on => {
 
     afterCompaction = async c => {
       const now = await $.clock.now()
-      // Both signals (the hook and SessionStart "compact") for one
-      // compaction: the epoch advances once.
-      if (now - lastAdvanceAt < EPOCH_DEDUPE_MS) return
-      lastAdvanceAt = now
       const code = c.code ?? sessionCode
       if (c.prefix !== undefined && c.prefix !== codePrefix) c = { ...c, prefix: undefined }
       const after = await usageOf(true)
       const tokensAfter = c.tokensAfter ?? after?.context.tokens
-      report = {
+      const mine: CompactionReport = {
         code,
         epoch: null,
         source: c.source,
@@ -1627,6 +1674,7 @@ export const register: Register = on => {
         dashera: { playbookAndRules: 'unknown', playbook: 'unknown', card: 'unknown' },
         samples: [],
       }
+      report = mine
       sampling = true
       noticeBaseline = tokensAfter ?? null
       noticeLast = null
@@ -1662,8 +1710,9 @@ export const register: Register = on => {
         answer = r === 'timeout' ? null : r
       }
       const n = parseEpoch(answer ?? undefined)
-      if (n !== null) epoch = n
-      if (report) report.epoch = epoch
+      // A second compaction may have ended meanwhile: the later epoch stays.
+      if (n !== null && (report === mine || epoch === null || n > epoch)) epoch = n
+      mine.epoch = n ?? epoch
       // Only the fixed pointer, never anything Dashera or the session wrote.
       void $.prompt.submit({ text: pointerPrompt(code, n) }).catch(() => undefined)
     }
@@ -1675,10 +1724,35 @@ export const register: Register = on => {
       const via = { prefix: p.prefix, code: p.code }
       try {
         const before = await usageOf()
+        let reported = false
+        const own = {
+          endedAt: null as number | null,
+          checkpointId: p.checkpointId,
+          end: async (done: CompactResult) => {
+            if (reported) return
+            reported = true
+            own.endedAt = await $.clock.now()
+            if (pendingCompaction?.id === p.id) pendingCompaction = null
+            handledCompactions.add(p.id)
+            await afterCompaction?.({
+              source: 'dashera-compact',
+              compactionId: p.id,
+              prefix: p.prefix,
+              code: p.code,
+              tokensBefore: done.tokensBefore ?? before?.context.tokens,
+              tokensAfter: done.tokensAfter,
+            })
+          },
+        }
+        ownCompaction = own
+        unnamedCompactions.push(own)
         let r: Awaited<ReturnType<typeof $.session.compact>> | 'timeout'
+        let call: Promise<Awaited<ReturnType<typeof $.session.compact>>> | null = null
         try {
-          r = await later($.session.compact({ instructions: compactInstructions(p.code, p.checkpointId, p.version) }), COMPACT_TIMEOUT_MS)
+          call = $.session.compact({ instructions: compactInstructions(p.code, p.checkpointId, p.version) })
+          r = await later(call, COMPACT_TIMEOUT_MS)
         } catch (err) {
+          forget(own)
           // An engine without plugin compaction: said at once, never pending.
           if (err instanceof TypeError) {
             pendingCompaction = null
@@ -1701,32 +1775,31 @@ export const register: Register = on => {
         handledCompactions.add(p.id)
         if (r === 'timeout') {
           cannotCompact('compaction did not answer; checkpoint saved')
+          // It can still end: then it is reported done, with this id.
+          void call
+            .then(late => ('skip' in late && typeof late.skip === 'string' ? forget(own) : own.end(late as CompactResult)))
+            .catch(() => forget(own))
           await reportCompaction(p.id, 'unknown', { detail: 'no answer within 10 minutes' }, via)
           return
         }
         if ('skip' in r && typeof r.skip === 'string') {
+          forget(own)
           cannotCompact('compaction was vetoed; checkpoint saved')
           await reportCompaction(p.id, 'vetoed', { detail: r.skip.slice(0, 160) }, via)
           return
         }
-        const done = r as { tokensBefore?: number; tokensAfter?: number }
-        await afterCompaction?.({
-          source: 'dashera-compact',
-          compactionId: p.id,
-          prefix: p.prefix,
-          code: p.code,
-          tokensBefore: done.tokensBefore ?? before?.context.tokens,
-          tokensAfter: done.tokensAfter,
-        })
+        await own.end(r as CompactResult)
       } finally {
         compacting = false
       }
     }
 
-    memoryTurnStart = async () => {
-      const now = await $.clock.now()
-      ownerTurn = nextTurnOwner || now - commandArmedAt < COMMAND_ARM_MS
+    memoryTurnStart = text => {
+      const commands = commandWaiting && !nextTurnForeign && text.includes(COMPACT_REQUEST_PROMPT)
+      if (commands) commandWaiting = false
+      ownerTurn = nextTurnOwner || commands
       nextTurnOwner = false
+      nextTurnForeign = false
     }
     memoryAfterCall = async (e, callNext, r) => {
       try {
@@ -1766,9 +1839,7 @@ export const register: Register = on => {
         const report2 = (id: string, status: string, extra: Record<string, unknown>) =>
           isPoll ? reportCompaction(id, status, extra, via) : Promise.resolve()
         if (!confirmed || !confirmed.checkpointId || !confirmed.compactionId || confirmed.compactionStatus !== 'pending') {
-          // No confirmation, no compaction, and /dashera-compact's arming
-          // ends with it: a later turn (a wake-up's) can't use it.
-          commandArmedAt = Number.NEGATIVE_INFINITY
+          // No confirmation, no compaction.
           if (!confirmed || confirmed.compactionStatus !== 'not_supported') {
             contextNote = 'Dashera: checkpoint not confirmed, not compacting'
             sayAgain?.()
@@ -1777,8 +1848,7 @@ export const register: Register = on => {
         }
         if (handledCompactions.has(confirmed.compactionId)) return r
         if (pendingCompaction?.id === confirmed.compactionId) return r
-        const now = await $.clock.now()
-        const byOwner = e.agentId === undefined && (ownerTurn || now - commandArmedAt < COMMAND_ARM_MS)
+        const byOwner = e.agentId === undefined && ownerTurn
         if (!byOwner) {
           handledCompactions.add(confirmed.compactionId)
           void report2(confirmed.compactionId, 'vetoed', {
@@ -1807,7 +1877,6 @@ export const register: Register = on => {
           })
           return r
         }
-        commandArmedAt = Number.NEGATIVE_INFINITY
         const candidate = { id: confirmed.compactionId, checkpointId: confirmed.checkpointId, version: confirmed.version, code: savedAs }
         if (!isPoll) {
           // Confirmed through the proven connector before it arms (A1).
@@ -1828,6 +1897,23 @@ export const register: Register = on => {
         // Never in the way of the call's own result.
       }
       return r
+    }
+    // Stopped while the save's turn still ran: the compaction it asked for
+    // is off too. One refused at an earlier turn's end still waits.
+    memoryTurnStopped = () => {
+      const p = pendingCompaction && pendingCompaction.tries === 0 && !compacting ? pendingCompaction : null
+      const u = unconfirmedSave?.tries === 1 ? unconfirmedSave : null
+      if (!p && !u) return
+      cannotCompact('you stopped the turn; checkpoint saved, not compacting')
+      if (u) {
+        unconfirmedSave = null
+        handledCompactions.add(u.id)
+      }
+      if (p) {
+        pendingCompaction = null
+        handledCompactions.add(p.id)
+        void reportCompaction(p.id, 'vetoed', { detail: 'stopped: the turn was interrupted' }, { prefix: p.prefix, code: p.code })
+      }
     }
     memoryAfterTurn = async () => {
       if (running.size > 0) return
