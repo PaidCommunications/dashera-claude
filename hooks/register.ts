@@ -6,7 +6,7 @@ import {
   COMPACT_REQUEST_PROMPT,
   COMPACT_TIMEOUT_MS,
   COMPACT_TRIES,
-  EPOCH_DEDUPE_MS,
+  SAME_COMPACTION_MS,
   GROWTH_TURNS,
   type CompactionReport,
   categorySplit,
@@ -1239,8 +1239,9 @@ export const register: Register = on => {
     // happened, where the session.compact hook didn't fire for it.
     if (c.source === 'compact') {
       const now = await $.clock.now()
-      const known = unnamedCompactions.findIndex(x => x.endedAt === null || now - x.endedAt < EPOCH_DEDUPE_MS)
-      if (known >= 0) unnamedCompactions.splice(0, known + 1)
+      // One that ended longer ago was never named, and no longer can be.
+      for (const x of [...unnamedCompactions]) if (x.endedAt !== null && now - x.endedAt >= SAME_COMPACTION_MS) forget(x)
+      if (unnamedCompactions.length > 0) unnamedCompactions.shift()
       else void afterCompaction?.({ source: 'compact (session start)' })
     }
     if (c.source === 'resume') {
@@ -1725,6 +1726,7 @@ export const register: Register = on => {
       try {
         const before = await usageOf()
         let reported = false
+        let timedOut = false
         const own = {
           endedAt: null as number | null,
           checkpointId: p.checkpointId,
@@ -1732,6 +1734,7 @@ export const register: Register = on => {
             if (reported) return
             reported = true
             own.endedAt = await $.clock.now()
+            if (timedOut) unnamedCompactions.push(own)
             if (pendingCompaction?.id === p.id) pendingCompaction = null
             handledCompactions.add(p.id)
             await afterCompaction?.({
@@ -1774,8 +1777,10 @@ export const register: Register = on => {
         pendingCompaction = null
         handledCompactions.add(p.id)
         if (r === 'timeout') {
+          timedOut = true
+          forget(own)
           cannotCompact('compaction did not answer; checkpoint saved')
-          // It can still end: then it is reported done, with this id.
+          // Hung, so it names no SessionStart. It can still end: then it is reported done, with this id.
           void call
             .then(late => ('skip' in late && typeof late.skip === 'string' ? forget(own) : own.end(late as CompactResult)))
             .catch(() => forget(own))

@@ -55,8 +55,14 @@ export const COMPACT_TIMEOUT_MS = 10 * 60_000
 export const BEFORE_COMPACT_MS = 6_000
 /** A compaction rejected because a turn ran is tried again at most this many turn ends. */
 export const COMPACT_TRIES = 3
-/** SessionStart "compact" names a compaction that ended at most this long ago. */
-export const EPOCH_DEDUPE_MS = 2 * 60_000
+/**
+ * SessionStart "compact" names a compaction still running, or one that ended
+ * at most this long ago. The app sends it as the compaction ends (measured 16
+ * Dec 2026: within a second), and it carries no id of its own, so a later one
+ * is another compaction. Declaring one twice costs a new context; missing one
+ * costs the restore.
+ */
+export const SAME_COMPACTION_MS = 10_000
 /** How many turns after a compaction the growth report samples. */
 export const GROWTH_TURNS = 5
 

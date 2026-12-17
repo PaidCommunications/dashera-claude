@@ -343,7 +343,7 @@ test('any compaction advances the epoch exactly once, even when both signals fir
   // one): Dashera being down never stops it.
   const result = await $.session.compact({ instructions: 'x', messages: [{ role: 'user', text: 'long history', toolUses: [] }] } as never)
   expect('skip' in result && result.skip).toBeFalsy()
-  await r.clock.advance(60_000)
+  await r.clock.advance(2_000)
   // And SessionStart says "compact" for the same compaction.
   await $.classic.SessionStart({ source: 'compact' } as never)
   await r.clock.advance(60_000)
@@ -444,6 +444,17 @@ test('a compaction that ends after ten minutes is reported done after all', asyn
   end()
   await r.clock.advance(5_000)
   expect(resumes(r.calls).map(a => (a.compaction as Args).status)).toEqual(['unknown', 'done'])
+})
+
+test('one compaction heard only from the hook, then another only from SessionStart: two contexts', async ($, on) => {
+  const r = await live($, on)
+  await $.session.compact({ instructions: 'x', messages: [{ role: 'user', text: 'long', toolUses: [] }] } as never)
+  await r.clock.advance(20_000)
+  await $.classic.SessionStart({ source: 'compact' } as never)
+  await r.clock.advance(5_000)
+  const declared = resumes(r.calls).filter(a => a.newContext === true)
+  expect(new Set(declared.map(a => a.contextOperation)).size).toBe(2)
+  expect(r.prompts.filter(p => POINTER_SHAPE.test(p))).toHaveLength(2)
 })
 
 test('two compactions inside two minutes are two, whichever signals each gives', async ($, on) => {
