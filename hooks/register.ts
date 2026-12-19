@@ -360,8 +360,14 @@ export function titleFromDashera(
 export const CONVERSATIONS_KEY = 'conversations'
 /** 0.3.0's key, one id per folder: never read, cleared once. */
 export const LEGACY_CONTINUITY_KEY = 'continuity'
-/** A stored id is offered for this long after its last check. */
-export const CONTINUITY_MAX_AGE_MS = 6 * 3600_000
+/**
+ * A stored id is offered for this long after its last check. Only a
+ * conversation's own transcript names it, so a long gap is no risk. The 6
+ * hours of 0.3.17 and earlier left a conversation reopened the next day, or
+ * after a restart, under a new code nobody named (Dashera task 02d32084,
+ * 19 Dec 2026).
+ */
+export const CONTINUITY_MAX_AGE_MS = 30 * 24 * 3600_000
 /** previousSessionId goes with checks until connected, at most this long. */
 export const PREVIOUS_SEND_MS = 10 * 60_000
 /** At most this many conversations are remembered. */
@@ -518,6 +524,7 @@ export const ACTIVITY_LABELS = [
   'Using a browser',
   'Working with a sub-agent',
   'Working',
+  'Waiting for you',
 ] as const
 export type ActivityLabel = (typeof ACTIVITY_LABELS)[number]
 
@@ -544,6 +551,29 @@ export function activityLabel(tool: string, dasheraPrefixes: Iterable<string> = 
   if (/^mcp__.*(chrome|browser|playwright|puppeteer)/i.test(tool)) return 'Using a browser'
   return 'Working'
 }
+
+/**
+ * The label while the session waits on its person (a permission prompt, a
+ * question), 0.3.18 (Dashera task 02d32084): sent only to a Dashera whose
+ * tool list names it, so an older one never sees a label it would drop.
+ */
+export const WAITING_LABEL: ActivityLabel = 'Waiting for you'
+export const takesWaiting = (t: { description: string }) => /Waiting for you/.test(t.description)
+
+/**
+ * The Claude app's warm spare process runs in a folder named spare-XXXXXX
+ * (~/.claude-spares/spare-pf5Yaf) before any conversation is behind it
+ * (0.3.18, Dashera task 02d32084): a copy there checks nothing until a
+ * conversation shows itself (its transcript or a prompt).
+ */
+export function isSpareFolder(folder: string | null | undefined): boolean {
+  if (!folder) return false
+  const base = folder.replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? ''
+  return /^spare-[A-Za-z0-9]+$/.test(base)
+}
+
+/** The status line while a spare process waits for its conversation. */
+export const SPARE_STATUS = 'Live on Dashera: waiting for a conversation in this window'
 
 /** The `mcp__<server>__` prefix of a wake tool's name, or null. */
 export const mcpPrefix = (name: string) => /^(mcp__.+__)wake_status$/.exec(name)?.[1] ?? null
@@ -1066,8 +1096,11 @@ export const register: Register = on => {
   let previousSince = 0
   let endedBy: string | null = null
   // A resume in a new process (0.3.1): its transcript, read once for the
-  // ids it continues.
-  let resumed = false
+  // ids it continues. From 0.3.18 every load reads it once, resumed or not:
+  // a plugin that loads after the engine's SessionStart never hears
+  // "resume", and the conversation came back under a new, unnamed code
+  // (Dashera task 02d32084). Only this conversation's own transcript counts.
+  let resumed = true
   let resumedTranscript: string | null = null
   // This copy of the plugin (0.3.1): Dashera wakes only the newest copy.
   // Its kind goes in front once its folder is known (0.3.15).
@@ -1115,6 +1148,8 @@ export const register: Register = on => {
   // running turn and when it was made (never anything else of the call), and
   // the prefixes of the Dashera connectors this copy checks through.
   let activity: { label: ActivityLabel; at: number } | null = null
+  // A prompt reached this conversation (0.3.18): a spare process has none.
+  let promptSeen = false
   const dasheraPrefixes = new Set<string>()
   // Tool calls in flight (0.3.18): the main loop's calls that started and
   // haven't answered yet, by a number of our own, with when each started.
@@ -1150,6 +1185,7 @@ export const register: Register = on => {
     // A prompt here (the connect prompt, say) may connect it again: check.
     endedPause = false
     permissionMode = permissionModeOf(e) ?? permissionMode
+    promptSeen = true
     return followDashera(await next(e))
   }).catch(
     ($, e, next) => next(e),
@@ -1158,6 +1194,7 @@ export const register: Register = on => {
   // idle. A subagent's run is part of a turn the main loop already holds.
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
+      promptSeen = true
       const now = await $.clock.now()
       // A new turn after an idle gap (0.3.8): the turns still open from
       // before it never reported their end, so they are over.
@@ -1186,6 +1223,23 @@ export const register: Register = on => {
     }
     return next(e)
   }).catch(($, e, next) => next(e))
+  // Waiting on its person (0.3.18, Dashera task 02d32084): a permission
+  // prompt or a question during a turn shows as "Waiting for you", and the
+  // turn going on again replaces it. Only the state, never what is asked.
+  on('session.state', async ($, e, next) => {
+    if (running.size > 0) {
+      try {
+        if (e.status === 'waiting') {
+          if (activity?.label !== WAITING_LABEL) activity = { label: WAITING_LABEL, at: await $.clock.now() }
+        } else if (activity?.label === WAITING_LABEL) {
+          activity = { label: 'Working', at: await $.clock.now() }
+        }
+      } catch {
+        // No label this time.
+      }
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
   on('classic.SessionStart', async ($, e, next) => {
     // A resumed conversation (continuity): it may go on under a new id.
     // Only a resume: a compact keeps the id, a fork is a new conversation.
@@ -1194,6 +1248,10 @@ export const register: Register = on => {
     if (c.source === 'resume') {
       resumed = true
       if (typeof c.transcript_path === 'string' && c.transcript_path) resumedTranscript = c.transcript_path
+    } else if (c.source && c.source !== 'startup') {
+      // A fork or a /clear is a new conversation, whatever its transcript
+      // holds (0.3.18 reads it by default): nothing carried over.
+      resumed = false
     }
     return followDashera(await next(e))
   }).catch(($, e, next) => next(e))
@@ -1705,6 +1763,19 @@ export const register: Register = on => {
         if (waitedForId === 1 || waitedForId === 3) void gather()
         return
       }
+      // The Claude app's spare process (0.3.18): no check, and no code,
+      // until a conversation shows itself here. Its folder and id are read
+      // again each time, since the spare goes on to serve a conversation.
+      if (isSpareFolder(cwdFull ?? where.folder) && !promptSeen) {
+        await gather()
+        if (isSpareFolder(cwdFull ?? where.folder) && !promptSeen) {
+          transcript = null
+          if (!(await findTranscript())) {
+            say(SPARE_STATUS)
+            return
+          }
+        }
+      }
       // A connector that refused the details may have been updated: offer
       // them again every 5 minutes.
       if (!sendWhere && Date.now() - whereDroppedAt > 5 * 60_000) sendWhere = true
@@ -1845,6 +1916,9 @@ export const register: Register = on => {
         // The conversation's title goes with the details, when it changed.
         const sending = titleToSend(title, lastSentTitle)
         const extra = sendWhere ? { ...where, ...(sending ? { title: sending } : {}) } : {}
+        // Still waiting on its person (0.3.18): the label is true now, so it
+        // stays fresh in Dashera (a minute) however long the prompt waits.
+        if (activity?.label === WAITING_LABEL && running.size > 0) activity = { label: WAITING_LABEL, at }
         // The turn report (0.3.6) rides on this same check; never from a
         // copy that stands down.
         const inFlightNow = toolsAt(at)
@@ -1871,7 +1945,10 @@ export const register: Register = on => {
           const withInstance = sendWhere && takesInstance(t) ? { ...extra, instance } : extra
           const turn = sendWhere && turnValue && takesTurnStarted(t) ? turnValue : null
           const delivered = sendWhere && deliveredValue && takesDelivered(t) ? deliveredValue : null
-          const act = turn && activityValue && takesActivity(t) ? activityValue : null
+          const act =
+            turn && activityValue && takesActivity(t) && (activityValue.label !== WAITING_LABEL || takesWaiting(t))
+              ? activityValue
+              : null
           const tool = turn && inFlight !== null && takesToolInFlight(t) ? inFlight : null
           const expired = sendWhere && expiredTool !== null && takesToolExpired(t) ? expiredTool : null
           const result = sendWhere && resultValue && takesDeliveryResult(t) ? resultValue : null
