@@ -1,4 +1,4 @@
-import type { Register, Timer } from 'claude-code'
+import type { EngineInterface, Register, Timer } from 'claude-code'
 import type { LiveCopyLease } from '../types'
 import { PLUGIN_VERSION } from './version'
 
@@ -820,6 +820,17 @@ export const takesDeliveryResult = (t: { description: string }) => /deliveryResu
 export const WAIT_SECONDS = 50
 /** A held check that never answers is given up after this long. */
 export const WAIT_TIMEOUT_MS = 65_000
+/**
+ * A check still running after this long is stuck (0.3.18, Dashera task
+ * 02d32084, part 5): a session whose MCP server kept reconnecting lost its
+ * heartbeat for good, every later tick returning at once behind it. The
+ * next tick clears it and checks again.
+ */
+export const STUCK_CHECK_MS = WAIT_TIMEOUT_MS + 30_000
+/** Whether a check that started at `since` counts as stuck at `now`. */
+export const checkIsStuck = (since: number, now: number) => now - since >= STUCK_CHECK_MS
+/** How long the tool list may take before this tick uses the last one. */
+export const TOOL_LIST_TIMEOUT_MS = 10_000
 /** Held checks start at least this far apart (at most 12 a minute). */
 export const PUSH_MIN_GAP_MS = 5_000
 /**
@@ -969,6 +980,12 @@ export const register: Register = on => {
   let lastMarker: string | null = null
   let lastWakeAt = Number.NEGATIVE_INFINITY
   let polling = false
+  // When the running check started, and which one it is (0.3.18): a stuck
+  // one is cleared, and anything it does later is dropped.
+  let pollingSince = 0
+  let pollGen = 0
+  // The last tool list read, for a tick whose read doesn't answer.
+  let lastTools: Awaited<ReturnType<EngineInterface['tool']['list']>> | null = null
   // A held check is open now (push, 0.3.11).
   let holding = false
   // This connection refused waitSeconds (0.3.14): plain checks from then on.
@@ -1672,7 +1689,16 @@ export const register: Register = on => {
       }
     }
     const tick = async () => {
-      if (polling || !interval) return
+      if (!interval) return
+      if (polling) {
+        // A check that never settled (0.3.18): cleared after STUCK_CHECK_MS,
+        // so it can't silence the heartbeat until the process restarts.
+        const now = await $.clock.now()
+        if (!checkIsStuck(pollingSince, now)) return
+        $.ui.log('Live on Dashera: a check never finished; starting over')
+        polling = false
+        holding = false
+      }
       // Never check before this conversation's id is known (up to ~30 s):
       // a check without it can't be told apart from the agent's others.
       if (!where.sessionId && waitedForId < 6) {
@@ -1697,9 +1723,11 @@ export const register: Register = on => {
       // them again every 5 minutes.
       if (!sendWhere && Date.now() - whereDroppedAt > 5 * 60_000) sendWhere = true
       polling = true
+      const gen = ++pollGen
       pushed = false
       try {
         const at = await $.clock.now()
+        pollingSince = at
         tickAt = at
         // One live copy (0.3.8): no check while another copy holds the lease.
         if (!(await leaseTurn(at))) {
@@ -1756,7 +1784,13 @@ export const register: Register = on => {
           titleReadAt = at
           await readTitle()
         }
-        const tools = await $.tool.list()
+        // The tool list can hang while an MCP server reconnects (0.3.18):
+        // this tick goes on with the last list, or skips without one.
+        const listed = await within($.tool.list(), TOOL_LIST_TIMEOUT_MS)
+        if (gen !== pollGen) return
+        if (listed) lastTools = listed
+        const tools = listed ?? lastTools
+        if (!tools) return
         // The Dashera connectors (0.3.9): a wake_status beside check_in or
         // advance_cursor under one prefix. From 0.3.17 only those the owner
         // confirmed are checked, written to or woken through.
@@ -2064,9 +2098,10 @@ export const register: Register = on => {
       } catch {
         // The connector may be reconnecting; the next tick tries again.
       } finally {
-        polling = false
+        // A check cleared as stuck leaves the flag to the one after it.
+        if (gen === pollGen) polling = false
         // Push (0.3.11): Dashera held that check, so hold the next one now.
-        if (pushed && interval && !endedPause) {
+        if (gen === pollGen && pushed && interval && !endedPause) {
           const gap = PUSH_MIN_GAP_MS - ((await $.clock.now()) - tickAt)
           nextHeld?.cancel()
           nextHeld = after(Math.max(1_000, gap), () => {

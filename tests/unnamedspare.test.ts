@@ -1,12 +1,15 @@
 import { expect, mock, test } from 'claude-code/testing'
 import {
   ACTIVITY_LABELS,
+  checkIsStuck,
   CONTINUITY_MAX_AGE_MS,
   CONVERSATIONS_KEY,
   isSpareFolder,
   POLL_MS,
   resumedFrom,
   SPARE_STATUS,
+  STUCK_CHECK_MS,
+  WAIT_TIMEOUT_MS,
   WAITING_LABEL,
 } from '../hooks/register'
 import { TRUST_SEED, withCheckIn } from './trust'
@@ -216,4 +219,42 @@ test('an older Dashera whose tool list lacks the waiting label never gets it', a
   expect(calls.length).toBeGreaterThanOrEqual(1)
   for (const c of calls) expect(c.activity).not.toBe('Waiting for you')
   await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: 'w2', reason: 'answer' })
+})
+
+// Part 5 (S-FC65C9, 18 Dec 2026): a tool list that never answered while an
+// MCP server reconnected held one check open forever, and every later tick
+// returned at once behind it: the heartbeat stopped in a live conversation.
+
+test('a tool list that never answers no longer stops the checks', async ($, on) => {
+  const clock = mock.clock(on)
+  storeOf(on, {})
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.id', () => ({ value: 'conv-stuck' }))
+  on('session.cwd', () => ({ value: '/Users/j/pc' }))
+  on('ui.status', () => ({ value: undefined }))
+  let hang = false
+  on('tool.list', () =>
+    hang ? new Promise<never>(() => {}) : { value: withCheckIn([{ name: TOOL, description: DESC }]) },
+  )
+  const checks: Check[] = []
+  on('tool.call', { tool: TOOL }, (_, e) => {
+    checks.push({ ...(e as unknown as Check) })
+    const text = JSON.stringify({ pending: false, marker: null, connected: true, session: { code: 'S-FC65C9', name: 'PC' } })
+    return { result: [{ type: 'text', text }], text }
+  })
+  await $.session.start({ cwd: '/Users/j/pc', surface: 'desktop', isInteractive: true })
+  await clock.advance(6_000 + POLL_MS)
+  const before = checks.length
+  expect(before).toBeGreaterThanOrEqual(1)
+  // The MCP server starts reconnecting: the tool list never answers again.
+  hang = true
+  await clock.advance(6 * POLL_MS)
+  // The checks go on with the last tool list.
+  expect(checks.length).toBeGreaterThanOrEqual(before + 3)
+})
+
+test('a check running past STUCK_CHECK_MS counts as stuck', () => {
+  expect(STUCK_CHECK_MS).toBe(WAIT_TIMEOUT_MS + 30_000)
+  expect(checkIsStuck(0, STUCK_CHECK_MS - 1)).toBe(false)
+  expect(checkIsStuck(0, STUCK_CHECK_MS)).toBe(true)
 })
