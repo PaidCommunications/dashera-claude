@@ -147,3 +147,58 @@ test('past a stale turn, a submit that answers at once still waits for its own t
   await r.clock.advance(POLL_MS)
   expect(r.calls.filter(c => c.deliveredMarker === 'w5')).toHaveLength(1)
 })
+
+test('a queued wake-up counts as delivered only when its own prompt starts the turn (0.3.18)', async ($, on) => {
+  let queue = true
+  const r = await live($, on, { queue: () => queue })
+  await $.turn.start({ text: 'long build', turnId: 'long-3' })
+  await $.tool.call({ tool: 'Bash', command: 'make', description: 'build' })
+  r.state.answer = { pending: true, marker: 'w6' }
+  await r.clock.advance(TURN_IDLE_MS + 60_000)
+  expect(r.prompts).toEqual([wakePrompt(undefined, 'mcp__dashera__')])
+  r.state.answer = { pending: false, marker: null }
+  queue = false
+  await $.turn.complete(done('long-3'))
+  // Another plugin's prompt (or the person's) starts the next turn first.
+  await $.turn.start({ text: 'New activity in another app. Run its check.', turnId: 'other-1' })
+  await r.clock.advance(POLL_MS)
+  expect(r.calls.every(c => c.deliveredMarker === undefined)).toBe(true)
+  await $.turn.complete(done('other-1'))
+  // Then the wake-up's own turn.
+  await $.turn.start({ text: wakePrompt(undefined, 'mcp__dashera__'), turnId: 'wake-3' })
+  await r.clock.advance(POLL_MS)
+  expect(r.calls.filter(c => c.deliveredMarker === 'w6')).toHaveLength(1)
+})
+
+test('another turn that starts while the wake-up\'s submit is still answering doesn\'t deliver it (0.3.18)', async ($, on) => {
+  const r = await live($, on, { queue: () => true })
+  r.state.answer = { pending: true, marker: 'w7' }
+  // Idle: the wake-up's submit goes and gets no answer in time.
+  for (let i = 0; i < 120 && r.prompts.length === 0; i++) await r.clock.advance(1_000)
+  expect(r.prompts).toEqual([wakePrompt(undefined, 'mcp__dashera__')])
+  // Before the submit's wait runs out, another plugin's prompt starts a
+  // turn, and it is still running when the wait ends.
+  await $.turn.start({ text: 'New activity in another app. Run its check.', turnId: 'other-2' })
+  r.state.answer = { pending: false, marker: null }
+  await r.clock.advance(35_000)
+  await r.clock.advance(POLL_MS)
+  expect(r.calls.every(c => c.deliveredMarker === undefined)).toBe(true)
+  await $.turn.complete(done('other-2'))
+  await r.clock.advance(POLL_MS)
+  expect(r.calls.every(c => c.deliveredMarker === undefined)).toBe(true)
+  // The wake-up's own turn.
+  await $.turn.start({ text: wakePrompt(undefined, 'mcp__dashera__'), turnId: 'wake-4' })
+  await r.clock.advance(POLL_MS)
+  expect(r.calls.filter(c => c.deliveredMarker === 'w7')).toHaveLength(1)
+})
+
+test('the wake-up\'s own turn starting while its submit is answering delivers it (0.3.18)', async ($, on) => {
+  const r = await live($, on, { queue: () => true })
+  r.state.answer = { pending: true, marker: 'w8' }
+  for (let i = 0; i < 120 && r.prompts.length === 0; i++) await r.clock.advance(1_000)
+  await $.turn.start({ text: wakePrompt(undefined, 'mcp__dashera__'), turnId: 'wake-5' })
+  r.state.answer = { pending: false, marker: null }
+  await r.clock.advance(35_000)
+  await r.clock.advance(POLL_MS)
+  expect(r.calls.filter(c => c.deliveredMarker === 'w8')).toHaveLength(1)
+})

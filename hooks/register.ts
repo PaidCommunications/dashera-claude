@@ -480,6 +480,17 @@ export const takesSession = (name: string) =>
   /^mcp__.+__(check_in|advance_cursor|name_my_session)$/.test(name)
 
 /**
+ * Whether a tool belongs to a connector the owner confirmed as Dashera
+ * (0.3.18). Another server may offer tools with the same names (a
+ * `wake_status`, a `check_in`): the plugin never fills, allows or reacts to
+ * those, whether or not a real Dashera is also connected.
+ */
+export function onConfirmed(name: string, connectors: ReadonlySet<string>): boolean {
+  const s = splitMcpName(name)
+  return s !== null && connectors.has(s.prefix)
+}
+
+/**
  * Dashera write tools whose `session` is the caller's own live session code
  * (0.3.9, Release 2b): the plugin fills it in when the call leaves it out.
  * Taken from Dashera's lib/agent-cli/src/tools.ts (every tool whose input
@@ -1029,6 +1040,12 @@ export const register: Register = on => {
   let turnSent: string | null = null
   let deliveredPending: string | null = null
   let queuedMarker: string | null = null
+  // The text of that queued wake-up, to know its turn when it starts (0.3.18).
+  let queuedText: string | null = null
+  // A wake-up's submit that hasn't answered yet, and whether a turn with its
+  // own text started meanwhile (0.3.18): another turn starting during the
+  // wait is not the wake-up's.
+  let submitting: { text: string; started: boolean } | null = null
   // Activity (0.3.7): the label of the main loop's latest tool call in the
   // running turn and when it was made (never anything else of the call), and
   // the prefixes of the Dashera connectors this copy checks through.
@@ -1065,6 +1082,7 @@ export const register: Register = on => {
   // idle. A subagent's run is part of a turn the main loop already holds.
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
+      if (submitting && e.text.trim() === submitting.text.trim()) submitting.started = true
       const now = await $.clock.now()
       // A new turn after an idle gap (0.3.8): the turns still open from
       // before it never reported their end, so they are over.
@@ -1072,10 +1090,14 @@ export const register: Register = on => {
       if (running.size === 0) {
         runningSince = now
         activity = null
-        // A wake-up that waited in the engine's queue enters with this turn.
-        if (queuedMarker) {
+        // A wake-up that waited in the engine's queue enters with this turn,
+        // and only when this turn's prompt is that wake-up's own text
+        // (0.3.18): another plugin's prompt, or the person's, can start the
+        // first turn after it.
+        if (queuedMarker && queuedText !== null && e.text.trim() === queuedText.trim()) {
           deliveredPending = queuedMarker
           queuedMarker = null
+          queuedText = null
         }
       }
       running.add(e.turnId)
@@ -1119,7 +1141,7 @@ export const register: Register = on => {
   // Only this plugin's own yes/no question goes through without a dialog;
   // the model's calls and every other tool are decided as before.
   on('tool.check', async ($, e, next) => {
-    if (isWakeTool(e.tool) && next.origin?.plugin === $.plugin.name) {
+    if (isWakeTool(e.tool) && next.origin?.plugin === $.plugin.name && onConfirmed(e.tool, connectors)) {
       return { decision: 'allow', reason: 'Live on Dashera check (yes or no only)' }
     }
     return next(e)
@@ -1153,7 +1175,9 @@ export const register: Register = on => {
     // The model connecting this conversation itself (0.3.5); never this
     // plugin's own checks.
     const origin = (next as unknown as { origin?: { plugin?: string } }).origin
-    if (isConnectTool(e.tool) && selfCalls === 0 && origin?.plugin !== $.plugin.name) engaged = true
+    if (isConnectTool(e.tool) && onConfirmed(e.tool, connectors) && selfCalls === 0 && origin?.plugin !== $.plugin.name) {
+      engaged = true
+    }
     // Activity (0.3.7): the kind of the main loop's latest call in a running
     // turn, as a fixed label; the call's arguments are never read here.
     if (e.agentId === undefined && running.size > 0 && origin?.plugin !== $.plugin.name) {
@@ -1172,7 +1196,7 @@ export const register: Register = on => {
       if (refusedSessionArg(r as { deny?: string; isError?: boolean; text?: string })) return noteWarning(await next(e))
       return noteWarning(r)
     }
-    if (!sessionCode || !takesSession(e.tool) || typeof args.session === 'string') {
+    if (!sessionCode || !takesSession(e.tool) || !onConfirmed(e.tool, connectors) || typeof args.session === 'string') {
       const prefix = splitMcpName(e.tool)?.prefix
       return prefix && connectors.has(prefix) ? noteWarning(await next(e)) : next(e)
     }
@@ -1433,8 +1457,10 @@ export const register: Register = on => {
       const d = due
       delivering = true
       try {
+        const text = wakePrompt(d.orgs, lastGood ? mcpPrefix(lastGood) : null)
+        const sent = (submitting = { text, started: false })
         const answer = await within(
-          $.prompt.submit({ text: wakePrompt(d.orgs, lastGood ? mcpPrefix(lastGood) : null) }).then(
+          $.prompt.submit({ text }).then(
             r => ('drop' in r && r.drop !== undefined ? 'dropped' : 'entered'),
             () => 'dropped' as const,
           ),
@@ -1453,15 +1479,21 @@ export const register: Register = on => {
         // the submit was answering is that turn).
         // Past a stale turn, "entered" may mean queued behind it: delivered
         // only once a turn of its own has started.
-        const started = running.size > 0 && runningSince >= now
+        // Its own turn started while the submit was answering: only a turn
+        // whose prompt is this wake-up's text, never one that merely began.
+        const started = sent.started
         if (started || (answer === 'entered' && !pastStale)) deliveredPending = d.marker
-        else queuedMarker = d.marker
+        else {
+          queuedMarker = d.marker
+          queuedText = text
+        }
         lastMarker = d.marker
         lastWakeAt = now
         // A burst that re-raised the same marker while this submit was
         // answering is the same wake-up: done too.
         if (due === d || due?.marker === d.marker) due = null
       } finally {
+        submitting = null
         delivering = false
       }
     }
