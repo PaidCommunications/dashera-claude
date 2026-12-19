@@ -1042,6 +1042,10 @@ export const register: Register = on => {
   let queuedMarker: string | null = null
   // The text of that queued wake-up, to know its turn when it starts (0.3.18).
   let queuedText: string | null = null
+  // A wake-up's submit that hasn't answered yet, and whether a turn with its
+  // own text started meanwhile (0.3.18): another turn starting during the
+  // wait is not the wake-up's.
+  let submitting: { text: string; started: boolean } | null = null
   // Activity (0.3.7): the label of the main loop's latest tool call in the
   // running turn and when it was made (never anything else of the call), and
   // the prefixes of the Dashera connectors this copy checks through.
@@ -1078,6 +1082,7 @@ export const register: Register = on => {
   // idle. A subagent's run is part of a turn the main loop already holds.
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
+      if (submitting && e.text.trim() === submitting.text.trim()) submitting.started = true
       const now = await $.clock.now()
       // A new turn after an idle gap (0.3.8): the turns still open from
       // before it never reported their end, so they are over.
@@ -1453,6 +1458,7 @@ export const register: Register = on => {
       delivering = true
       try {
         const text = wakePrompt(d.orgs, lastGood ? mcpPrefix(lastGood) : null)
+        const sent = (submitting = { text, started: false })
         const answer = await within(
           $.prompt.submit({ text }).then(
             r => ('drop' in r && r.drop !== undefined ? 'dropped' : 'entered'),
@@ -1473,7 +1479,9 @@ export const register: Register = on => {
         // the submit was answering is that turn).
         // Past a stale turn, "entered" may mean queued behind it: delivered
         // only once a turn of its own has started.
-        const started = running.size > 0 && runningSince >= now
+        // Its own turn started while the submit was answering: only a turn
+        // whose prompt is this wake-up's text, never one that merely began.
+        const started = sent.started
         if (started || (answer === 'entered' && !pastStale)) deliveredPending = d.marker
         else {
           queuedMarker = d.marker
@@ -1485,6 +1493,7 @@ export const register: Register = on => {
         // answering is the same wake-up: done too.
         if (due === d || due?.marker === d.marker) due = null
       } finally {
+        submitting = null
         delivering = false
       }
     }
