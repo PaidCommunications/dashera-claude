@@ -1,0 +1,260 @@
+import { expect, mock, test } from 'claude-code/testing'
+import {
+  ACTIVITY_LABELS,
+  checkIsStuck,
+  CONTINUITY_MAX_AGE_MS,
+  CONVERSATIONS_KEY,
+  isSpareFolder,
+  POLL_MS,
+  resumedFrom,
+  SPARE_STATUS,
+  STUCK_CHECK_MS,
+  WAIT_TIMEOUT_MS,
+  WAITING_LABEL,
+} from '../hooks/register'
+import { TRUST_SEED, withCheckIn } from './trust'
+
+// 0.3.18 (Dashera task 02d32084, 19 Dec 2026). A conversation reopened
+// after a restart came back under a new code nobody named, and the Claude
+// app's warm spare process claimed a code of its own with no conversation
+// behind it. A permission prompt shows as "Waiting for you".
+
+const TOOL = 'mcp__dashera__wake_status'
+const DESC =
+  'Yes or no: anything new in Dashera. The plugin sends previousSessionId, activity and activityAt ("Working", "Waiting for you").'
+
+type Check = Record<string, unknown>
+type On = Parameters<Parameters<typeof test>[1]>[1]
+
+const transcript = (...ids: string[]) =>
+  ids.map(id => JSON.stringify({ type: 'user', sessionId: id, message: { content: 'x' } })).join('\n') + '\n'
+
+function storeOf(on: On, initial: Record<string, unknown>) {
+  const store: Record<string, unknown> = { ...TRUST_SEED, ...initial }
+  on('store.get', (_, e) => ({ value: store[e.key] }))
+  on('store.set', (_, e) => {
+    store[e.key] = JSON.parse(JSON.stringify(e.value))
+    return { value: undefined }
+  })
+  return store
+}
+
+function connector(on: On, checks: Check[], cwd: () => string, statuses?: string[], description = DESC) {
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: cwd() }))
+  on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description }]) }))
+  on('ui.status', (_, e) => {
+    statuses?.push(String((e as { text?: unknown }).text ?? ''))
+    return { value: undefined }
+  })
+  on('tool.call', { tool: TOOL }, (_, e) => {
+    checks.push({ ...(e as unknown as Check) })
+    const text = JSON.stringify({ pending: false, marker: null, connected: true, session: { code: 'S-2AFF27', name: 'CRM' } })
+    return { result: [{ type: 'text', text }], text }
+  })
+}
+
+function headOf(on: On, text: string) {
+  on('process.run', (_, e) => {
+    const argv = (e as { argv: string[] }).argv
+    const ran = { stderr: '', isStdoutTruncated: false, isStderrTruncated: false }
+    if (argv[0] === 'head') return { value: { ...ran, exitCode: 0, stdout: text } }
+    return { value: { ...ran, exitCode: 1, stdout: '' } }
+  })
+}
+
+test('a conversation reopened days later still names the id its own transcript continues', () => {
+  const now = Date.now()
+  const s = { old: { at: now - 3 * 24 * 3600_000 } }
+  expect(resumedFrom(s, ['old', 'new'], 'new', now)).toBe('old')
+  expect(CONTINUITY_MAX_AGE_MS).toBeGreaterThanOrEqual(30 * 24 * 3600_000)
+  expect(resumedFrom(s, ['old', 'new'], 'new', now - 3 * 24 * 3600_000 + CONTINUITY_MAX_AGE_MS + 1)).toBeNull()
+})
+
+test('a plugin that loads after the engine\'s SessionStart still carries the old session over', async ($, on) => {
+  const clock = mock.clock(on)
+  storeOf(on, { [CONVERSATIONS_KEY]: { 'conv-old': { at: Date.now() - 2 * 24 * 3600_000 } } })
+  mock.env(on, { HOME: '/Users/j' })
+  on('fs.exists', () => ({ value: true }))
+  on('session.id', () => ({ value: 'conv-restarted' }))
+  headOf(on, transcript('conv-old', 'conv-old', 'conv-restarted'))
+  const checks: Check[] = []
+  connector(on, checks, () => '/Users/j/crm')
+  // No classic.SessionStart reaches this copy: it loaded after it.
+  await $.session.start({ cwd: '/Users/j/crm', surface: 'desktop', isInteractive: true })
+  await clock.advance(6_000)
+  expect(checks[0]?.['sessionId']).toBe('conv-restarted')
+  expect(checks[0]?.['previousSessionId']).toBe('conv-old')
+})
+
+test('a fork heard at SessionStart carries nothing over, even with its transcript found', async ($, on) => {
+  const clock = mock.clock(on)
+  storeOf(on, { [CONVERSATIONS_KEY]: { 'conv-old': { at: Date.now() - 60_000 } } })
+  mock.env(on, { HOME: '/Users/j' })
+  on('fs.exists', () => ({ value: true }))
+  on('session.id', () => ({ value: 'conv-fork' }))
+  on('classic.SessionStart', () => ({}))
+  headOf(on, transcript('conv-old', 'conv-fork'))
+  const checks: Check[] = []
+  connector(on, checks, () => '/Users/j/crm')
+  await $.classic.SessionStart({ source: 'fork', transcript_path: '/t/conv-fork.jsonl' } as never)
+  await $.session.start({ cwd: '/Users/j/crm', surface: 'desktop', isInteractive: true })
+  await clock.advance(6_000 + POLL_MS)
+  expect(checks.length).toBeGreaterThanOrEqual(1)
+  for (const c of checks) expect(c['previousSessionId']).toBeUndefined()
+})
+
+test('spare folders: the Claude app\'s spare-XXXXXX only', () => {
+  expect(isSpareFolder('/Users/j/.claude-spares/spare-pf5Yaf')).toBe(true)
+  expect(isSpareFolder('spare-Z4zU65/')).toBe(true)
+  expect(isSpareFolder('/Users/j/spare parts')).toBe(false)
+  expect(isSpareFolder('/Users/j/Humboldt Gardens Operations')).toBe(false)
+  expect(isSpareFolder(null)).toBe(false)
+})
+
+test('a spare process checks nothing and claims no code until its conversation shows itself', async ($, on) => {
+  const clock = mock.clock(on)
+  storeOf(on, {})
+  mock.env(on, { HOME: '/Users/j' })
+  let hasTranscript = false
+  on('fs.exists', () => ({ value: hasTranscript }))
+  on('fs.list', () => ({ value: [] }))
+  on('session.id', () => ({ value: 'spare-conv' }))
+  const statuses: string[] = []
+  const checks: Check[] = []
+  connector(on, checks, () => '/Users/j/.claude-spares/spare-pf5Yaf', statuses)
+  await $.session.start({ cwd: '/Users/j/.claude-spares/spare-pf5Yaf', surface: 'desktop', isInteractive: true })
+  await clock.advance(6_000 + 3 * POLL_MS)
+  expect(checks).toHaveLength(0)
+  expect(statuses).toContain(SPARE_STATUS)
+  // The spare now serves a conversation: its transcript appears.
+  hasTranscript = true
+  await clock.advance(POLL_MS)
+  expect(checks.length).toBeGreaterThanOrEqual(1)
+})
+
+test('a prompt in a spare-folder window counts as a conversation', async ($, on) => {
+  const clock = mock.clock(on)
+  storeOf(on, {})
+  mock.env(on, { HOME: '/Users/j' })
+  on('fs.exists', () => ({ value: false }))
+  on('fs.list', () => ({ value: [] }))
+  on('session.id', () => ({ value: 'spare-conv' }))
+  on('classic.UserPromptSubmit', () => ({}))
+  const checks: Check[] = []
+  connector(on, checks, () => '/Users/j/.claude-spares/spare-pf5Yaf')
+  await $.session.start({ cwd: '/Users/j/.claude-spares/spare-pf5Yaf', surface: 'desktop', isInteractive: true })
+  await clock.advance(6_000 + POLL_MS)
+  expect(checks).toHaveLength(0)
+  await $.classic.UserPromptSubmit({ prompt: 'hello' } as never)
+  await clock.advance(POLL_MS)
+  expect(checks.length).toBeGreaterThanOrEqual(1)
+})
+
+test('the waiting label is one of the fixed labels', () => {
+  expect(ACTIVITY_LABELS).toContain(WAITING_LABEL)
+  expect(WAITING_LABEL).toBe('Waiting for you')
+})
+
+const WTOOL = 'mcp__618e79f2-adbe-49a0-a83c-37cbf0b55c46__wake_status'
+async function liveTurn($: Parameters<Parameters<typeof test>[1]>[0], on: On, description: string) {
+  const clock = mock.clock(on)
+  const calls: Check[] = []
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.id', () => ({ value: 'sess-waiting' }))
+  on('session.cwd', () => ({ value: '/w' }))
+  on('tool.list', () => ({ value: withCheckIn([{ name: WTOOL, description, mcp: true }]) }))
+  storeOf(on, {})
+  on('tool.call', (_, e) => {
+    if (e.tool === WTOOL) {
+      calls.push({ ...(e as unknown as Check) })
+      const text = JSON.stringify({ pending: false, marker: null, session: { code: 'S-C0721A', name: null }, pollSeconds: 15 })
+      return { result: [{ type: 'text', text }], text }
+    }
+    return { result: [{ type: 'text', text: 'ok' }], text: 'ok' }
+  })
+  on('ui.status', () => ({ value: undefined }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  on('session.state', (_, e) => ({ status: e.status }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(6_000)
+  return { clock, calls }
+}
+
+const WDESC =
+  'Dashera wake. Each copy sends instance. The plugin reports turnStartedAt, deliveredMarker, activity and activityAt: "Working", "Waiting for you".'
+
+test('a permission prompt during a turn shows as "Waiting for you", and the turn going on replaces it', async ($, on) => {
+  const { clock, calls } = await liveTurn($, on, WDESC)
+  await $.turn.start({ text: 'q', turnId: 'w1' })
+  await $.tool.call({ tool: 'Bash', command: 'make', description: 'build' })
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  await clock.advance(POLL_MS)
+  expect(calls.at(-1)!.activity).toBe('Waiting for you')
+  // Still waiting a while later: the label's time is the check's, so it
+  // never goes stale in Dashera while the prompt waits.
+  const first = String(calls.at(-1)!.activityAt)
+  await clock.advance(3 * POLL_MS)
+  expect(calls.at(-1)!.activity).toBe('Waiting for you')
+  expect(Date.parse(String(calls.at(-1)!.activityAt))).toBeGreaterThan(Date.parse(first))
+  // Answered: the turn runs on.
+  await $.session.state({ status: 'busy' })
+  await clock.advance(POLL_MS)
+  expect(calls.at(-1)!.activity).toBe('Working')
+  // Nothing of the prompt itself is ever sent.
+  for (const c of calls) expect(JSON.stringify(c)).not.toContain('permission prompt')
+  await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: 'w1', reason: 'answer' })
+})
+
+test('an older Dashera whose tool list lacks the waiting label never gets it', async ($, on) => {
+  const { clock, calls } = await liveTurn(
+    $,
+    on,
+    'Dashera wake. Each copy sends instance. The plugin reports turnStartedAt, deliveredMarker, activity and activityAt.',
+  )
+  await $.turn.start({ text: 'q', turnId: 'w2' })
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  await clock.advance(POLL_MS)
+  expect(calls.length).toBeGreaterThanOrEqual(1)
+  for (const c of calls) expect(c.activity).not.toBe('Waiting for you')
+  await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: 'w2', reason: 'answer' })
+})
+
+// Part 5 (S-FC65C9, 18 Dec 2026): a tool list that never answered while an
+// MCP server reconnected held one check open forever, and every later tick
+// returned at once behind it: the heartbeat stopped in a live conversation.
+
+test('a tool list that never answers no longer stops the checks', async ($, on) => {
+  const clock = mock.clock(on)
+  storeOf(on, {})
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.id', () => ({ value: 'conv-stuck' }))
+  on('session.cwd', () => ({ value: '/Users/j/pc' }))
+  on('ui.status', () => ({ value: undefined }))
+  let hang = false
+  on('tool.list', () =>
+    hang ? new Promise<never>(() => {}) : { value: withCheckIn([{ name: TOOL, description: DESC }]) },
+  )
+  const checks: Check[] = []
+  on('tool.call', { tool: TOOL }, (_, e) => {
+    checks.push({ ...(e as unknown as Check) })
+    const text = JSON.stringify({ pending: false, marker: null, connected: true, session: { code: 'S-FC65C9', name: 'PC' } })
+    return { result: [{ type: 'text', text }], text }
+  })
+  await $.session.start({ cwd: '/Users/j/pc', surface: 'desktop', isInteractive: true })
+  await clock.advance(6_000 + POLL_MS)
+  const before = checks.length
+  expect(before).toBeGreaterThanOrEqual(1)
+  // The MCP server starts reconnecting: the tool list never answers again.
+  hang = true
+  await clock.advance(6 * POLL_MS)
+  // The checks go on with the last tool list.
+  expect(checks.length).toBeGreaterThanOrEqual(before + 3)
+})
+
+test('a check running past STUCK_CHECK_MS counts as stuck', () => {
+  expect(STUCK_CHECK_MS).toBe(WAIT_TIMEOUT_MS + 30_000)
+  expect(checkIsStuck(0, STUCK_CHECK_MS - 1)).toBe(false)
+  expect(checkIsStuck(0, STUCK_CHECK_MS)).toBe(true)
+})

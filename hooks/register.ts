@@ -1,4 +1,4 @@
-import type { Register, Timer } from 'claude-code'
+import type { EngineInterface, Register, Timer } from 'claude-code'
 import type { LiveCopyLease } from '../types'
 import { PLUGIN_VERSION } from './version'
 
@@ -300,8 +300,14 @@ export function titleFromDashera(
 export const CONVERSATIONS_KEY = 'conversations'
 /** 0.3.0's key, one id per folder: never read, cleared once. */
 export const LEGACY_CONTINUITY_KEY = 'continuity'
-/** A stored id is offered for this long after its last check. */
-export const CONTINUITY_MAX_AGE_MS = 6 * 3600_000
+/**
+ * A stored id is offered for this long after its last check. Only a
+ * conversation's own transcript names it, so a long gap is no risk. The 6
+ * hours of 0.3.17 and earlier left a conversation reopened the next day, or
+ * after a restart, under a new code nobody named (Dashera task 02d32084,
+ * 19 Dec 2026).
+ */
+export const CONTINUITY_MAX_AGE_MS = 30 * 24 * 3600_000
 /** previousSessionId goes with checks until connected, at most this long. */
 export const PREVIOUS_SEND_MS = 10 * 60_000
 /** At most this many conversations are remembered. */
@@ -438,6 +444,7 @@ export const ACTIVITY_LABELS = [
   'Using a browser',
   'Working with a sub-agent',
   'Working',
+  'Waiting for you',
 ] as const
 export type ActivityLabel = (typeof ACTIVITY_LABELS)[number]
 
@@ -465,6 +472,29 @@ export function activityLabel(tool: string, dasheraPrefixes: Iterable<string> = 
   return 'Working'
 }
 
+/**
+ * The label while the session waits on its person (a permission prompt, a
+ * question), 0.3.18 (Dashera task 02d32084): sent only to a Dashera whose
+ * tool list names it, so an older one never sees a label it would drop.
+ */
+export const WAITING_LABEL: ActivityLabel = 'Waiting for you'
+export const takesWaiting = (t: { description: string }) => /Waiting for you/.test(t.description)
+
+/**
+ * The Claude app's warm spare process runs in a folder named spare-XXXXXX
+ * (~/.claude-spares/spare-pf5Yaf) before any conversation is behind it
+ * (0.3.18, Dashera task 02d32084): a copy there checks nothing until a
+ * conversation shows itself (its transcript or a prompt).
+ */
+export function isSpareFolder(folder: string | null | undefined): boolean {
+  if (!folder) return false
+  const base = folder.replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? ''
+  return /^spare-[A-Za-z0-9]+$/.test(base)
+}
+
+/** The status line while a spare process waits for its conversation. */
+export const SPARE_STATUS = 'Live on Dashera: waiting for a conversation in this window'
+
 /** The `mcp__<server>__` prefix of a wake tool's name, or null. */
 export const mcpPrefix = (name: string) => /^(mcp__.+__)wake_status$/.exec(name)?.[1] ?? null
 
@@ -478,6 +508,17 @@ const isWakeTool = (name: string) => /(^|__)wake_status$/.test(name)
 // The Dashera tools that take this session's code (2 Nov 2026).
 export const takesSession = (name: string) =>
   /^mcp__.+__(check_in|advance_cursor|name_my_session)$/.test(name)
+
+/**
+ * Whether a tool belongs to a connector the owner confirmed as Dashera
+ * (0.3.18). Another server may offer tools with the same names (a
+ * `wake_status`, a `check_in`): the plugin never fills, allows or reacts to
+ * those, whether or not a real Dashera is also connected.
+ */
+export function onConfirmed(name: string, connectors: ReadonlySet<string>): boolean {
+  const s = splitMcpName(name)
+  return s !== null && connectors.has(s.prefix)
+}
 
 /**
  * Dashera write tools whose `session` is the caller's own live session code
@@ -779,6 +820,17 @@ export const takesDeliveryResult = (t: { description: string }) => /deliveryResu
 export const WAIT_SECONDS = 50
 /** A held check that never answers is given up after this long. */
 export const WAIT_TIMEOUT_MS = 65_000
+/**
+ * A check still running after this long is stuck (0.3.18, Dashera task
+ * 02d32084, part 5): a session whose MCP server kept reconnecting lost its
+ * heartbeat for good, every later tick returning at once behind it. The
+ * next tick clears it and checks again.
+ */
+export const STUCK_CHECK_MS = WAIT_TIMEOUT_MS + 30_000
+/** Whether a check that started at `since` counts as stuck at `now`. */
+export const checkIsStuck = (since: number, now: number) => now - since >= STUCK_CHECK_MS
+/** How long the tool list may take before this tick uses the last one. */
+export const TOOL_LIST_TIMEOUT_MS = 10_000
 /** Held checks start at least this far apart (at most 12 a minute). */
 export const PUSH_MIN_GAP_MS = 5_000
 /**
@@ -928,6 +980,12 @@ export const register: Register = on => {
   let lastMarker: string | null = null
   let lastWakeAt = Number.NEGATIVE_INFINITY
   let polling = false
+  // When the running check started, and which one it is (0.3.18): a stuck
+  // one is cleared, and anything it does later is dropped.
+  let pollingSince = 0
+  let pollGen = 0
+  // The last tool list read, for a tick whose read doesn't answer.
+  let lastTools: Awaited<ReturnType<EngineInterface['tool']['list']>> | null = null
   // A held check is open now (push, 0.3.11).
   let holding = false
   // This connection refused waitSeconds (0.3.14): plain checks from then on.
@@ -986,8 +1044,11 @@ export const register: Register = on => {
   let previousSince = 0
   let endedBy: string | null = null
   // A resume in a new process (0.3.1): its transcript, read once for the
-  // ids it continues.
-  let resumed = false
+  // ids it continues. From 0.3.18 every load reads it once, resumed or not:
+  // a plugin that loads after the engine's SessionStart never hears
+  // "resume", and the conversation came back under a new, unnamed code
+  // (Dashera task 02d32084). Only this conversation's own transcript counts.
+  let resumed = true
   let resumedTranscript: string | null = null
   // This copy of the plugin (0.3.1): Dashera wakes only the newest copy.
   // Its kind goes in front once its folder is known (0.3.15).
@@ -1029,10 +1090,18 @@ export const register: Register = on => {
   let turnSent: string | null = null
   let deliveredPending: string | null = null
   let queuedMarker: string | null = null
+  // The text of that queued wake-up, to know its turn when it starts (0.3.18).
+  let queuedText: string | null = null
+  // A wake-up's submit that hasn't answered yet, and whether a turn with its
+  // own text started meanwhile (0.3.18): another turn starting during the
+  // wait is not the wake-up's.
+  let submitting: { text: string; started: boolean } | null = null
   // Activity (0.3.7): the label of the main loop's latest tool call in the
   // running turn and when it was made (never anything else of the call), and
   // the prefixes of the Dashera connectors this copy checks through.
   let activity: { label: ActivityLabel; at: number } | null = null
+  // A prompt reached this conversation (0.3.18): a spare process has none.
+  let promptSeen = false
   const dasheraPrefixes = new Set<string>()
   // The main loop's last sign of life (0.3.8): its turn's start or its
   // latest tool call, whichever is later.
@@ -1057,6 +1126,7 @@ export const register: Register = on => {
   on('classic.UserPromptSubmit', async ($, e, next) => {
     // A prompt here (the connect prompt, say) may connect it again: check.
     endedPause = false
+    promptSeen = true
     return followDashera(await next(e))
   }).catch(
     ($, e, next) => next(e),
@@ -1065,6 +1135,8 @@ export const register: Register = on => {
   // idle. A subagent's run is part of a turn the main loop already holds.
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
+      if (submitting && e.text.trim() === submitting.text.trim()) submitting.started = true
+      promptSeen = true
       const now = await $.clock.now()
       // A new turn after an idle gap (0.3.8): the turns still open from
       // before it never reported their end, so they are over.
@@ -1072,10 +1144,14 @@ export const register: Register = on => {
       if (running.size === 0) {
         runningSince = now
         activity = null
-        // A wake-up that waited in the engine's queue enters with this turn.
-        if (queuedMarker) {
+        // A wake-up that waited in the engine's queue enters with this turn,
+        // and only when this turn's prompt is that wake-up's own text
+        // (0.3.18): another plugin's prompt, or the person's, can start the
+        // first turn after it.
+        if (queuedMarker && queuedText !== null && e.text.trim() === queuedText.trim()) {
           deliveredPending = queuedMarker
           queuedMarker = null
+          queuedText = null
         }
       }
       running.add(e.turnId)
@@ -1091,6 +1167,23 @@ export const register: Register = on => {
     }
     return next(e)
   }).catch(($, e, next) => next(e))
+  // Waiting on its person (0.3.18, Dashera task 02d32084): a permission
+  // prompt or a question during a turn shows as "Waiting for you", and the
+  // turn going on again replaces it. Only the state, never what is asked.
+  on('session.state', async ($, e, next) => {
+    if (running.size > 0) {
+      try {
+        if (e.status === 'waiting') {
+          if (activity?.label !== WAITING_LABEL) activity = { label: WAITING_LABEL, at: await $.clock.now() }
+        } else if (activity?.label === WAITING_LABEL) {
+          activity = { label: 'Working', at: await $.clock.now() }
+        }
+      } catch {
+        // No label this time.
+      }
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
   on('classic.SessionStart', async ($, e, next) => {
     // A resumed conversation (continuity): it may go on under a new id.
     // Only a resume: a compact keeps the id, a fork is a new conversation.
@@ -1098,6 +1191,10 @@ export const register: Register = on => {
     if (c.source === 'resume') {
       resumed = true
       if (typeof c.transcript_path === 'string' && c.transcript_path) resumedTranscript = c.transcript_path
+    } else if (c.source && c.source !== 'startup') {
+      // A fork or a /clear is a new conversation, whatever its transcript
+      // holds (0.3.18 reads it by default): nothing carried over.
+      resumed = false
     }
     return followDashera(await next(e))
   }).catch(($, e, next) => next(e))
@@ -1119,7 +1216,7 @@ export const register: Register = on => {
   // Only this plugin's own yes/no question goes through without a dialog;
   // the model's calls and every other tool are decided as before.
   on('tool.check', async ($, e, next) => {
-    if (isWakeTool(e.tool) && next.origin?.plugin === $.plugin.name) {
+    if (isWakeTool(e.tool) && next.origin?.plugin === $.plugin.name && onConfirmed(e.tool, connectors)) {
       return { decision: 'allow', reason: 'Live on Dashera check (yes or no only)' }
     }
     return next(e)
@@ -1153,7 +1250,9 @@ export const register: Register = on => {
     // The model connecting this conversation itself (0.3.5); never this
     // plugin's own checks.
     const origin = (next as unknown as { origin?: { plugin?: string } }).origin
-    if (isConnectTool(e.tool) && selfCalls === 0 && origin?.plugin !== $.plugin.name) engaged = true
+    if (isConnectTool(e.tool) && onConfirmed(e.tool, connectors) && selfCalls === 0 && origin?.plugin !== $.plugin.name) {
+      engaged = true
+    }
     // Activity (0.3.7): the kind of the main loop's latest call in a running
     // turn, as a fixed label; the call's arguments are never read here.
     if (e.agentId === undefined && running.size > 0 && origin?.plugin !== $.plugin.name) {
@@ -1172,7 +1271,7 @@ export const register: Register = on => {
       if (refusedSessionArg(r as { deny?: string; isError?: boolean; text?: string })) return noteWarning(await next(e))
       return noteWarning(r)
     }
-    if (!sessionCode || !takesSession(e.tool) || typeof args.session === 'string') {
+    if (!sessionCode || !takesSession(e.tool) || !onConfirmed(e.tool, connectors) || typeof args.session === 'string') {
       const prefix = splitMcpName(e.tool)?.prefix
       return prefix && connectors.has(prefix) ? noteWarning(await next(e)) : next(e)
     }
@@ -1433,8 +1532,10 @@ export const register: Register = on => {
       const d = due
       delivering = true
       try {
+        const text = wakePrompt(d.orgs, lastGood ? mcpPrefix(lastGood) : null)
+        const sent = (submitting = { text, started: false })
         const answer = await within(
-          $.prompt.submit({ text: wakePrompt(d.orgs, lastGood ? mcpPrefix(lastGood) : null) }).then(
+          $.prompt.submit({ text }).then(
             r => ('drop' in r && r.drop !== undefined ? 'dropped' : 'entered'),
             () => 'dropped' as const,
           ),
@@ -1453,15 +1554,21 @@ export const register: Register = on => {
         // the submit was answering is that turn).
         // Past a stale turn, "entered" may mean queued behind it: delivered
         // only once a turn of its own has started.
-        const started = running.size > 0 && runningSince >= now
+        // Its own turn started while the submit was answering: only a turn
+        // whose prompt is this wake-up's text, never one that merely began.
+        const started = sent.started
         if (started || (answer === 'entered' && !pastStale)) deliveredPending = d.marker
-        else queuedMarker = d.marker
+        else {
+          queuedMarker = d.marker
+          queuedText = text
+        }
         lastMarker = d.marker
         lastWakeAt = now
         // A burst that re-raised the same marker while this submit was
         // answering is the same wake-up: done too.
         if (due === d || due?.marker === d.marker) due = null
       } finally {
+        submitting = null
         delivering = false
       }
     }
@@ -1582,7 +1689,16 @@ export const register: Register = on => {
       }
     }
     const tick = async () => {
-      if (polling || !interval) return
+      if (!interval) return
+      if (polling) {
+        // A check that never settled (0.3.18): cleared after STUCK_CHECK_MS,
+        // so it can't silence the heartbeat until the process restarts.
+        const now = await $.clock.now()
+        if (!checkIsStuck(pollingSince, now)) return
+        $.ui.log('Live on Dashera: a check never finished; starting over')
+        polling = false
+        holding = false
+      }
       // Never check before this conversation's id is known (up to ~30 s):
       // a check without it can't be told apart from the agent's others.
       if (!where.sessionId && waitedForId < 6) {
@@ -1590,13 +1706,28 @@ export const register: Register = on => {
         if (waitedForId === 1 || waitedForId === 3) void gather()
         return
       }
+      // The Claude app's spare process (0.3.18): no check, and no code,
+      // until a conversation shows itself here. Its folder and id are read
+      // again each time, since the spare goes on to serve a conversation.
+      if (isSpareFolder(cwdFull ?? where.folder) && !promptSeen) {
+        await gather()
+        if (isSpareFolder(cwdFull ?? where.folder) && !promptSeen) {
+          transcript = null
+          if (!(await findTranscript())) {
+            say(SPARE_STATUS)
+            return
+          }
+        }
+      }
       // A connector that refused the details may have been updated: offer
       // them again every 5 minutes.
       if (!sendWhere && Date.now() - whereDroppedAt > 5 * 60_000) sendWhere = true
       polling = true
+      const gen = ++pollGen
       pushed = false
       try {
         const at = await $.clock.now()
+        pollingSince = at
         tickAt = at
         // One live copy (0.3.8): no check while another copy holds the lease.
         if (!(await leaseTurn(at))) {
@@ -1653,7 +1784,13 @@ export const register: Register = on => {
           titleReadAt = at
           await readTitle()
         }
-        const tools = await $.tool.list()
+        // The tool list can hang while an MCP server reconnects (0.3.18):
+        // this tick goes on with the last list, or skips without one.
+        const listed = await within($.tool.list(), TOOL_LIST_TIMEOUT_MS)
+        if (gen !== pollGen) return
+        if (listed) lastTools = listed
+        const tools = listed ?? lastTools
+        if (!tools) return
         // The Dashera connectors (0.3.9): a wake_status beside check_in or
         // advance_cursor under one prefix. From 0.3.17 only those the owner
         // confirmed are checked, written to or woken through.
@@ -1730,6 +1867,9 @@ export const register: Register = on => {
         // The conversation's title goes with the details, when it changed.
         const sending = titleToSend(title, lastSentTitle)
         const extra = sendWhere ? { ...where, ...(sending ? { title: sending } : {}) } : {}
+        // Still waiting on its person (0.3.18): the label is true now, so it
+        // stays fresh in Dashera (a minute) however long the prompt waits.
+        if (activity?.label === WAITING_LABEL && running.size > 0) activity = { label: WAITING_LABEL, at }
         // The turn report (0.3.6) rides on this same check; never from a
         // copy that stands down.
         const turnValue = standingDown
@@ -1749,7 +1889,10 @@ export const register: Register = on => {
           const withInstance = sendWhere && takesInstance(t) ? { ...extra, instance } : extra
           const turn = sendWhere && turnValue && takesTurnStarted(t) ? turnValue : null
           const delivered = sendWhere && deliveredValue && takesDelivered(t) ? deliveredValue : null
-          const act = turn && activityValue && takesActivity(t) ? activityValue : null
+          const act =
+            turn && activityValue && takesActivity(t) && (activityValue.label !== WAITING_LABEL || takesWaiting(t))
+              ? activityValue
+              : null
           const result = sendWhere && resultValue && takesDeliveryResult(t) ? resultValue : null
           const isBroken = sendWhere && broken && takesDeliveryBroken(t)
           // Push (0.3.11; every check from 0.3.12, turns too): once Dashera
@@ -1955,9 +2098,10 @@ export const register: Register = on => {
       } catch {
         // The connector may be reconnecting; the next tick tries again.
       } finally {
-        polling = false
+        // A check cleared as stuck leaves the flag to the one after it.
+        if (gen === pollGen) polling = false
         // Push (0.3.11): Dashera held that check, so hold the next one now.
-        if (pushed && interval && !endedPause) {
+        if (gen === pollGen && pushed && interval && !endedPause) {
           const gap = PUSH_MIN_GAP_MS - ((await $.clock.now()) - tickAt)
           nextHeld?.cancel()
           nextHeld = after(Math.max(1_000, gap), () => {
