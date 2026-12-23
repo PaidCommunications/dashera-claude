@@ -130,6 +130,29 @@ test('a spare process checks nothing and claims no code until its conversation s
   expect(checks.length).toBeGreaterThanOrEqual(1)
 })
 
+test('a slow spare-window scan never overlaps the next tick\'s (Gipity 6811cc2e point 2)', async ($, on) => {
+  const clock = mock.clock(on)
+  storeOf(on, {})
+  mock.env(on, { HOME: '/Users/j' })
+  // 40 project folders whose files never answer: each look waits out its
+  // 1 s limit, so one scan takes over 40 s, longer than a tick (30 s).
+  on('fs.exists', () => new Promise(() => {}))
+  const listedAt: number[] = []
+  on('fs.list', () => {
+    listedAt.push(clock.now())
+    return { value: Array.from({ length: 40 }, (_, i) => ({ name: `p${i}`, kind: 'dir' })) }
+  })
+  on('session.id', () => ({ value: 'spare-conv' }))
+  const checks: Check[] = []
+  connector(on, checks, () => '/Users/j/.claude-spares/spare-pf5Yaf')
+  await $.session.start({ cwd: '/Users/j/.claude-spares/spare-pf5Yaf', surface: 'desktop', isInteractive: true })
+  await clock.advance(6_000 + 6 * POLL_MS)
+  expect(checks).toHaveLength(0)
+  expect(listedAt.length).toBeGreaterThanOrEqual(2)
+  // Each scan starts only after the one before it ended (2 s + 40 x 1 s).
+  for (let i = 1; i < listedAt.length; i++) expect(listedAt[i]! - listedAt[i - 1]!).toBeGreaterThanOrEqual(40_000)
+})
+
 test('a prompt in a spare-folder window counts as a conversation', async ($, on) => {
   const clock = mock.clock(on)
   storeOf(on, {})

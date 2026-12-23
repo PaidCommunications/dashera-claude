@@ -1754,32 +1754,48 @@ export const register: Register = on => {
         confirming = false
       }
     }
-    const tick = async () => {
-      if (polling || !interval) return
-      // Never check before this conversation's id is known (up to ~30 s):
-      // a check without it can't be told apart from the agent's others.
-      if (!where.sessionId && waitedForId < 6) {
-        waitedForId += 1
-        if (waitedForId === 1 || waitedForId === 3) void gather()
-        return
-      }
-      // The Claude app's spare process (0.3.18): no check, and no code,
-      // until a conversation shows itself here. Its folder and id are read
-      // again each time, since the spare goes on to serve a conversation.
-      if (isSpareFolder(cwdFull ?? where.folder) && !promptSeen) {
-        await gather()
+    // Before a check (Gipity 6811cc2e point 2): wait for the conversation's
+    // id, and in the Claude app's spare process for its conversation. Runs
+    // holding the check's flag, so a slow transcript scan (up to a second
+    // a project folder) never runs alongside the next tick's. True when the
+    // check may go on, still holding the flag; false once it is released.
+    const readyToCheck = async (): Promise<boolean> => {
+      try {
+        // Never check before this conversation's id is known (up to ~30 s):
+        // a check without it can't be told apart from the agent's others.
+        if (!where.sessionId && waitedForId < 6) {
+          waitedForId += 1
+          if (waitedForId === 1 || waitedForId === 3) void gather()
+          polling = false
+          return false
+        }
+        // The Claude app's spare process (0.3.18): no check, and no code,
+        // until a conversation shows itself here. Its folder and id are read
+        // again each time, since the spare goes on to serve a conversation.
         if (isSpareFolder(cwdFull ?? where.folder) && !promptSeen) {
-          transcript = null
-          if (!(await findTranscript())) {
-            say(SPARE_STATUS)
-            return
+          await gather()
+          if (isSpareFolder(cwdFull ?? where.folder) && !promptSeen) {
+            transcript = null
+            if (!(await findTranscript())) {
+              say(SPARE_STATUS)
+              polling = false
+              return false
+            }
           }
         }
+        return true
+      } catch (err) {
+        polling = false
+        throw err
       }
+    }
+    const tick = async () => {
+      if (polling || !interval) return
+      polling = true
+      if (!(await readyToCheck())) return
       // A connector that refused the details may have been updated: offer
       // them again every 5 minutes.
       if (!sendWhere && Date.now() - whereDroppedAt > 5 * 60_000) sendWhere = true
-      polling = true
       pushed = false
       try {
         const at = await $.clock.now()
