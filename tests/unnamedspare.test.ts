@@ -6,6 +6,8 @@ import {
   isSpareFolder,
   POLL_MS,
   resumedFrom,
+  topLevelSessionId,
+  transcriptSessionIds,
   SPARE_STATUS,
   WAITING_LABEL,
 } from '../hooks/register'
@@ -99,6 +101,28 @@ test('a fork heard at SessionStart carries nothing over, even with its transcrip
   await clock.advance(6_000 + POLL_MS)
   expect(checks.length).toBeGreaterThanOrEqual(1)
   for (const c of checks) expect(c['previousSessionId']).toBeUndefined()
+})
+
+test('only a record\'s own top-level sessionId counts, never one nested in a tool\'s input (Gipity 6811cc2e point 3)', () => {
+  const own = JSON.stringify({ type: 'user', sessionId: 'new-id', message: { content: 'x' } })
+  // The current conversation calling a tool with someone else's id.
+  const synthetic = JSON.stringify({
+    type: 'assistant',
+    sessionId: 'new-id',
+    message: { content: [{ type: 'tool_use', input: { sessionId: 'unrelated-id' } }] },
+  })
+  const toolOnly = JSON.stringify({ type: 'assistant', message: { content: [{ input: { sessionId: 'unrelated-id' } }] } })
+  expect(transcriptSessionIds([own, synthetic, toolOnly].join('\n'))).toEqual(['new-id'])
+  expect(topLevelSessionId(toolOnly)).toBe(null)
+  // An earlier id written by the earlier records is still found.
+  const old = JSON.stringify({ type: 'user', sessionId: 'old-id', message: { content: 'y' } })
+  expect(transcriptSessionIds([old, synthetic].join('\n'))).toEqual(['old-id', 'new-id'])
+  // A record cut off by the head's byte limit still gives the id before the cut.
+  const cut = JSON.stringify({ type: 'user', sessionId: 'old-id', message: { content: 'z'.repeat(500) } }).slice(0, 200)
+  expect(topLevelSessionId(cut)).toBe('old-id')
+  // A string value that happens to read "sessionId" is not a key.
+  expect(topLevelSessionId(JSON.stringify({ note: 'sessionId', sessionId: 'a' }))).toBe('a')
+  expect(topLevelSessionId(JSON.stringify({ tags: ['sessionId'], x: { sessionId: 'b' } }))).toBe(null)
 })
 
 test('spare folders: the Claude app\'s spare-XXXXXX only', () => {

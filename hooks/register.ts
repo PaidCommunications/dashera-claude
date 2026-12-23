@@ -404,11 +404,60 @@ export function rememberConversation(store: ConversationStore, id: string, at: n
  */
 export function transcriptSessionIds(head: string): string[] {
   const seen: string[] = []
-  for (const m of head.matchAll(/"sessionId"\s*:\s*"([^"\\]{1,200})"/g)) {
-    const id = m[1]!
-    if (!seen.includes(id)) seen.push(id)
+  for (const line of head.split('\n')) {
+    const id = topLevelSessionId(line)
+    if (id && !seen.includes(id)) seen.push(id)
   }
   return seen
+}
+
+/**
+ * A transcript record's own sessionId: the record's top-level key only,
+ * never one nested in a tool's input or a message (Gipity 6811cc2e point
+ * 3). Read key by key at depth 1, so a record cut off by the head's byte
+ * limit still gives the id written before the cut.
+ */
+export function topLevelSessionId(line: string): string | null {
+  let depth = 0
+  let i = 0
+  const n = line.length
+  // A JSON string from line[i] (a quote): its text, and the index after it.
+  const str = (): string | null => {
+    let out = ''
+    for (let j = i + 1; j < n; j++) {
+      const c = line[j]!
+      if (c === '\\') {
+        out += line[j + 1] ?? ''
+        j++
+      } else if (c === '"') {
+        i = j + 1
+        return out
+      } else out += c
+    }
+    i = n
+    return null
+  }
+  while (i < n) {
+    const c = line[i]!
+    if (c === '"') {
+      const atKey = depth === 1
+      const text = str()
+      if (text === null) return null
+      if (!atKey || text !== 'sessionId') continue
+      // A key at the top: its value, if it is a string.
+      while (i < n && /\s/.test(line[i]!)) i++
+      if (line[i] !== ':') continue
+      i++
+      while (i < n && /\s/.test(line[i]!)) i++
+      if (line[i] !== '"') continue
+      const value = str()
+      return value && value.length <= 200 ? value : null
+    }
+    if (c === '{' || c === '[') depth++
+    else if (c === '}' || c === ']') depth--
+    i++
+  }
+  return null
 }
 
 /**
