@@ -1,6 +1,25 @@
 import type { Register, Timer } from 'claude-code'
 import type { LiveCopyLease } from '../types'
 import { PLUGIN_VERSION } from './version'
+import {
+  BEFORE_COMPACT_MS,
+  COMPACT_REQUEST_PROMPT,
+  COMPACT_TIMEOUT_MS,
+  COMPACT_TRIES,
+  SAME_COMPACTION_MS,
+  GROWTH_TURNS,
+  type CompactionReport,
+  categorySplit,
+  compactInstructions,
+  isCompactRequest,
+  isOwnerOrigin,
+  noticeDue,
+  noticeText,
+  parseCheckpointAnswer,
+  parseEpoch,
+  pointerPrompt,
+  reportText,
+} from './memory'
 
 // Dashera wake-ups (1 Nov 2026). Every 30 seconds (15 from 5 Nov to 8 Dec 2026), between turns, ask the
 // Dashera connector's wake_status tool "is anything new waiting for me?".
@@ -183,7 +202,7 @@ export function wakePrompt(organizationIds?: unknown, prefix?: string | null): s
   }
   return `New activity in Dashera (organization ids ${ids.join(', ')}). Run check_in with brief: true in each, passing its id as organization.${via}`
 }
-// 30 s since 0.3.10 (8 Dec 2026): half the check-in load of 15 s. A wake-up
+// 30 s since 0.4.0 (8 Dec 2026): half the check-in load of 15 s. A wake-up
 // still comes within about a minute; the lease timings follow it.
 export const POLL_MS = 30_000
 // Never two wake-ups closer than this, however busy Dashera gets (2 minutes
@@ -274,6 +293,66 @@ export function lastCustomTitle(tail: string): string | null {
   }
   return null
 }
+
+// ---- Context size (0.4.0, Dashera Token savings 2) ----
+/** How much of the transcript's end is read for the last turn's usage. */
+export const CONTEXT_TAIL_BYTES = 256 * 1024
+/** The usage is read again at most this often (with the title's cadence). */
+export const CONTEXT_REFRESH_MS = 60_000
+/** A size is sent again when it moved by more than this share... */
+export const CONTEXT_RESEND_SHARE = 0.05
+/** ...or this long after it was last sent. */
+export const CONTEXT_RESEND_MS = 10 * 60_000
+
+/**
+ * The conversation's context size in tokens, from the end of its
+ * transcript: the usage numbers on the last main-thread (not isSidechain)
+ * assistant line. input_tokens + cache_creation_input_tokens +
+ * cache_read_input_tokens is what the next turn reloads. Numbers only: the
+ * line's content is never kept or sent. Null when the tail holds none.
+ */
+export function lastContextTokens(tail: string): number | null {
+  const lines = tail.split('\n')
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!
+    if (!line.includes('"usage"') || !line.includes('"assistant"')) continue
+    try {
+      const row = JSON.parse(line) as {
+        type?: unknown
+        isSidechain?: unknown
+        message?: { usage?: Record<string, unknown> }
+      }
+      if (row.type !== 'assistant' || row.isSidechain === true) continue
+      const u = row.message?.usage
+      if (!u || typeof u !== 'object') continue
+      const n = (k: string) => {
+        const v = u[k]
+        return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0
+      }
+      const total = n('input_tokens') + n('cache_creation_input_tokens') + n('cache_read_input_tokens')
+      return total > 0 ? Math.min(total, 10_000_000) : null
+    } catch {
+      // A line the tail cut, or not JSON: look further up.
+    }
+  }
+  return null
+}
+
+/** The size to send with this check: a new one, a big move, or a stale send. */
+export function contextToSend(
+  current: number | null,
+  lastSent: number | null,
+  lastSentAt: number,
+  now: number,
+): number | null {
+  if (current === null) return null
+  if (lastSent === null) return current
+  if (Math.abs(current - lastSent) > lastSent * CONTEXT_RESEND_SHARE) return current
+  return now - lastSentAt >= CONTEXT_RESEND_MS ? current : null
+}
+
+/** Whether this Dashera takes contextTokens (0.4.0; its tool list says so). */
+export const takesContext = (t: { description: string }) => /contextTokens/.test(t.description)
 
 /** The title to send with this check: only one that differs from the last sent. */
 export function titleToSend(current: string | null, lastSent: string | null): string | null {
@@ -477,7 +556,7 @@ export const takesPrevious = (t: { description: string }) => /previousSessionId/
 const isWakeTool = (name: string) => /(^|__)wake_status$/.test(name)
 // The Dashera tools that take this session's code (2 Nov 2026).
 export const takesSession = (name: string) =>
-  /^mcp__.+__(check_in|advance_cursor|name_my_session)$/.test(name)
+  /^mcp__.+__(check_in|advance_cursor|name_my_session|resume_work)$/.test(name)
 
 /**
  * Dashera write tools whose `session` is the caller's own live session code
@@ -490,7 +569,7 @@ export const takesSession = (name: string) =>
  * input schema, so this list must be kept in step with Dashera's tools.
  */
 export const SESSION_WRITE_TOOLS: ReadonlySet<string> = new Set([
-  'act_on_rep_change', 'add_bot_document', 'add_email_image', 'add_email_image_from_url',
+  'act_on_rep_change', 'add_bot_document', 'checkpoint_work', 'add_email_image', 'add_email_image_from_url',
   'add_hr_note', 'add_project_member', 'approve_my_playbook', 'approve_spif_payouts',
   'archive_crm_account', 'archive_project', 'archive_thread', 'build_accept_review_round',
   'build_approve_plan', 'build_cancel_review_round', 'build_create_list', 'build_create_room',
@@ -739,6 +818,27 @@ export function wakeTools<T extends { name: string; description: string }>(
   return tools.filter(t => isWakeTool(t.name)).sort((a, b) => rank(a) - rank(b))
 }
 
+/**
+ * Whether the engine's facts about an MCP server (tool.describe's
+ * mcpServer) allow it to be Dashera: a direct HTTP(S) server or a vouched
+ * claude.ai connector whose origin is dashera.com (or a subdomain, or this
+ * computer for a local Dashera). Facts the engine doesn't give (a stdio
+ * server, a proxy that hides its upstream, no origin) can't rule it out:
+ * true, and the poll's session-code check decides.
+ */
+export function isDasheraServer(f: { type: string; origin?: string; connectorId?: string }): boolean {
+  const direct = f.type === 'http' || f.type === 'sse' || f.type === 'ws'
+  const vouched = f.type === 'claudeai-proxy' && !!f.connectorId
+  if (!(direct || vouched) || !f.origin) return true
+  let host: string
+  try {
+    host = new URL(f.origin).hostname.toLowerCase()
+  } catch {
+    return true
+  }
+  return host === 'dashera.com' || host.endsWith('.dashera.com') || host === 'localhost' || host === '127.0.0.1' || host === '[::1]'
+}
+
 /** A stood-down copy asks this often in case the keeper went away (0.3.5). */
 export const STAND_DOWN_RECHECK_MS = 10 * 60_000
 /** The one line a copy that stands down shows (0.3.5). */
@@ -951,11 +1051,40 @@ export const register: Register = on => {
   const burstOrgs: string[] = []
   let stillPending = false
   let sessionCode: string | null = null
+  // Session memory (0.4.0): the context-full note on the status line, and
+  // how to show the status line again; the compaction handler, for the
+  // SessionStart fallback.
+  let contextNote: string | null = null
+  let sayAgain: (() => void) | null = null
+  let afterCompaction:
+    | ((c: {
+        source: string
+        compactionId?: string
+        tokensBefore?: number
+        tokensAfter?: number
+        prefix?: string
+        code?: string
+      }) => Promise<void>)
+    | null = null
   // Filling session on writes (0.3.9): the prefix of the connector whose
   // check gave the code, whether that check said connected, the Dashera
   // connectors the tool list shows, whether a sessionWarning was shown in
   // this conversation, and how to show it (set at session.start).
   let codePrefix: string | null = null
+  // Session memory (0.4.0, A1 round 2): the only connector trusted for
+  // memory work is the poll's own (codePrefix), whose wake_status answered
+  // this conversation's id with its session code. A save through any other
+  // connector is confirmed through that one (resume_work shows the same
+  // compaction, pending, for this session) before it arms, and every report,
+  // new context and pointer goes through it. A proof by the other
+  // connector's own answer can be forged: it saw the code in the save.
+  //
+  // Where the engine says which server a connector is (the tool.describe
+  // event's mcpServer: its transport, origin and vouched claude.ai connector
+  // id), one that names another address than Dashera's is never polled or
+  // trusted. A local (stdio) server has no address in the API, so it is
+  // judged by the poll's code alone.
+  const serverFacts = new Map<string, { type: string; origin?: string; connectorId?: string }>()
   let codeConnected = false
   let connectors: ReadonlySet<string> = new Set()
   // The confirmed connector (0.3.17): the store's record as last read, the
@@ -976,6 +1105,12 @@ export const register: Register = on => {
   let title: string | null = null
   let lastSentTitle: string | null = null
   let pendingTitle: string | null = null
+  // Context size (0.4.0): the last turn's, as the transcript said, and the
+  // size last sent to Dashera and when.
+  let contextTokens: number | null = null
+  let lastSentContext: number | null = null
+  let lastSentContextAt = 0
+  let contextReadAt = Number.NEGATIVE_INFINITY
   // Ended (0.2.15): no checks until a prompt arrives in this conversation.
   let endedPause = false
   // Continuity (0.3.0): the id this conversation last checked in under while
@@ -1072,6 +1207,7 @@ export const register: Register = on => {
       if (running.size === 0) {
         runningSince = now
         activity = null
+        memoryTurnStart?.(e.text)
         // A wake-up that waited in the engine's queue enters with this turn.
         if (queuedMarker) {
           deliveredPending = queuedMarker
@@ -1088,6 +1224,10 @@ export const register: Register = on => {
       activity = null
       // Idle again: check now rather than at the next tick.
       checkSoon?.()
+      // Session memory (0.4.0): after the turn has ended, never in it.
+      ownerTurn = false
+      if (e.isAborted) memoryTurnStopped?.()
+      $.clock.after(MEMORY_AFTER_TURN_MS, () => void memoryAfterTurn?.())
     }
     return next(e)
   }).catch(($, e, next) => next(e))
@@ -1095,6 +1235,15 @@ export const register: Register = on => {
     // A resumed conversation (continuity): it may go on under a new id.
     // Only a resume: a compact keeps the id, a fork is a new conversation.
     const c = e as { source?: string; transcript_path?: string }
+    // Session memory (0.4.0): the fallback signal that a compaction
+    // happened, where the session.compact hook didn't fire for it.
+    if (c.source === 'compact') {
+      const now = await $.clock.now()
+      // One that ended longer ago was never named, and no longer can be.
+      for (const x of [...unnamedCompactions]) if (x.endedAt !== null && now - x.endedAt >= SAME_COMPACTION_MS) forget(x)
+      if (unnamedCompactions.length > 0) unnamedCompactions.shift()
+      else void afterCompaction?.({ source: 'compact (session start)' })
+    }
     if (c.source === 'resume') {
       resumed = true
       if (typeof c.transcript_path === 'string' && c.transcript_path) resumedTranscript = c.transcript_path
@@ -1121,6 +1270,11 @@ export const register: Register = on => {
   on('tool.check', async ($, e, next) => {
     if (isWakeTool(e.tool) && next.origin?.plugin === $.plugin.name) {
       return { decision: 'allow', reason: 'Live on Dashera check (yes or no only)' }
+    }
+    // Session memory (0.4.0): this plugin's own report of a compaction to
+    // its own session's memory (resume_work), never the model's calls.
+    if (/^mcp__.+__resume_work$/.test(e.tool) && next.origin?.plugin === $.plugin.name) {
+      return { decision: 'allow', reason: 'Dashera session memory: report a compaction' }
     }
     return next(e)
   }).catch(($, e, next) =>
@@ -1149,6 +1303,7 @@ export const register: Register = on => {
   // writes that only move forward or set a name), so when an old tool list
   // refuses the argument the call goes on as the agent wrote it.
   on('tool.call', async ($, e, next) => {
+    const r = await (async () => {
     const args = e as unknown as Record<string, unknown>
     // The model connecting this conversation itself (0.3.5); never this
     // plugin's own checks.
@@ -1183,6 +1338,8 @@ export const register: Register = on => {
       // Refused before it ran: send it as written below.
     }
     return next(e)
+    })()
+    return memoryAfterCall ? ((await memoryAfterCall(e, next, r)) as typeof r) : r
   }).catch(($, e, next) => next(e))
 
   // /dashera-connectors (0.3.17): shows which connectors are confirmed and
@@ -1217,8 +1374,595 @@ export const register: Register = on => {
     }
   })
 
+  // What the engine says about each MCP server (tool.describe's mcpServer),
+  // by connector prefix. Recorded only; the description is never changed.
+  on('tool.describe', async ($, e, next) => {
+    const out = await next(e)
+    const p = splitMcpName(e.tool)?.prefix
+    if (p && e.mcpServer) serverFacts.set(p, { ...e.mcpServer })
+    return out
+  }).catch(($, e, next) => next(e))
+  // A connector the engine says is another server than Dashera.
+  const pinnedOut = (prefix: string) => {
+    const f = serverFacts.get(prefix)
+    return !!f && !isDasheraServer(f)
+  }
+
+  // ---- Session memory (0.4.0, Dashera Session memory 1) ----
+  // See hooks/memory.ts. State: whether the running main-loop turn is the
+  // owner's (a prompt the person typed started it), whether the next one
+  // will be, /dashera-compact's arming, the compaction Dashera confirmed,
+  // the ones already handled, the epoch Dashera last gave, when it last
+  // advanced (the two compaction signals are one), the notice's place, and
+  // the latest compaction's report.
+  let ownerTurn = false
+  let nextTurnOwner = false
+  // /dashera-compact authorizes one turn: the one its own fixed prompt
+  // starts. Nothing else that runs after it, and nothing once that turn ends.
+  let commandWaiting = false
+  // The last prompt since the latest turn came from neither the person nor
+  // this plugin: it can't pass for the command's.
+  let nextTurnForeign = false
+  // The connector (prefix) and session code the save went through: a
+  // session can have two Dashera connectors, and the one the poll uses may
+  // not be the one the model saved through (Release 2e live test, 24 Nov).
+  let pendingCompaction: {
+    id: string
+    checkpointId: string
+    version: number
+    tries: number
+    prefix: string
+    code: string
+  } | null = null
+  let compacting = false
+  const handledCompactions = new Set<string>()
+  let epoch: number | null = null
+  // Each compaction of the main conversation, until SessionStart has named
+  // it too: one compaction gives both signals, two give them twice.
+  type Compaction = { endedAt: number | null }
+  const unnamedCompactions: Compaction[] = []
+  // The one this plugin is running: its hook and its own call both see it
+  // end, in either order, and it is reported once, with its id.
+  let ownCompaction: (Compaction & { checkpointId: string; end: (r: CompactResult) => Promise<void> }) | null = null
+  type CompactResult = { tokensBefore?: number; tokensAfter?: number }
+  const forget = (c: Compaction) => {
+    const i = unnamedCompactions.indexOf(c)
+    if (i >= 0) unnamedCompactions.splice(i, 1)
+  }
+  let noticeBaseline: number | null = null
+  let noticeLast: number | null = null
+  let report: CompactionReport | null = null
+  let sampling = false
+  let memoryTurnStart: ((text: string) => void) | null = null
+  let memoryAfterCall: ((e: { tool: string; agentId?: string }, next: unknown, r: unknown) => Promise<unknown>) | null = null
+  let memoryAfterTurn: (() => Promise<void>) | null = null
+  let memoryTurnStopped: (() => void) | null = null
+  let compactNow: (() => Promise<void>) | null = null
+  // A save through another connector whose confirmation couldn't be read
+  // (a timeout, an empty answer): tried again at the next turn ends.
+  let unconfirmedSave: {
+    id: string
+    checkpointId: string
+    version: number
+    code: string
+    tries: number
+  } | null = null
+  let confirmSave: ((id: string) => Promise<'yes' | 'no' | 'unknown'>) | null = null
+  let submitCompactRequest: (() => void) | null = null
+  let saveBeforeCompact: (() => Promise<void>) | null = null
+  /** The memory work after a turn waits this long, so it runs outside the turn. */
+  const MEMORY_AFTER_TURN_MS = 1_000
+
+  // Whose turn this is: a prompt the person typed (composer, Remote
+  // Control) makes the next turn, or the running one, the owner's; anything
+  // else delivered into a running turn takes that away.
+  on('prompt.submit', async ($, e, next) => {
+    const owner = isOwnerOrigin((e as { origin?: unknown }).origin)
+    // The owner asked in plain words: say on the status line that the
+    // session saves to Dashera first. The session itself decides.
+    if (owner && isCompactRequest(e.text) && sessionCode) {
+      contextNote = 'Dashera: backing up to Dashera before compacting'
+      sayAgain?.()
+    }
+    if ((e as { turnId?: string }).turnId !== undefined) ownerTurn = ownerTurn && owner ? true : owner
+    else {
+      nextTurnOwner = owner
+      const from = (e as { origin?: { kind?: string; name?: string } }).origin
+      nextTurnForeign = !owner && !(from?.kind === 'plugin' && from.name === $.plugin.name)
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  on('command.run', { command: 'dashera-compact' }, async ($, e) => {
+    if (/^\s*report\s*$/i.test(e.args)) return { text: reportText(report) }
+    if (!isOwnerOrigin(e.origin)) return { text: 'Only the owner can run /dashera-compact.' }
+    if (!sessionCode) return { text: 'This conversation is not a connected Dashera session, so there is nothing to save to. Nothing was compacted.' }
+    if (pendingCompaction || compacting) return { text: 'A compaction is already waiting for this turn to end. Nothing new was started.' }
+    commandWaiting = true
+    submitCompactRequest?.()
+    return { text: 'Saving this session to Dashera. It compacts when Dashera confirms the checkpoint and the turn ends.' }
+  }).catch(() => ({ text: 'Dashera: /dashera-compact failed before it started. Nothing was compacted.' }))
+
+
+  // At each idle turn end: compact if Dashera confirmed one; then read the
+  // real size for the notice and the growth report. Never during a turn.
+
+  // Any compaction of the main conversation (the owner's /compact, the
+  // runtime's own, another plugin's): Dashera saves a checkpoint first
+  // (0.4.0), then it runs, the epoch advances, and the pointer turn starts.
+  // Never a veto; Dashera gets BEFORE_COMPACT_MS at most. One computed ahead
+  // of time ("precompute") saves too: what it summarizes is the state now.
+  on('session.compact', async ($, e, next) => {
+    if (e.agentId === undefined) {
+      try {
+        await saveBeforeCompact?.()
+      } catch {
+        // Nothing stops a compaction.
+      }
+    }
+    if (e.agentId !== undefined || e.trigger === 'precompute') return next(e)
+    const own = e.trigger === 'plugin' && ownCompaction && e.instructions?.includes(ownCompaction.checkpointId) ? ownCompaction : null
+    const it: Compaction = own ?? { endedAt: null }
+    if (!own) unnamedCompactions.push(it)
+    let r: Awaited<ReturnType<typeof next>>
+    try {
+      r = await next(e)
+    } catch (err) {
+      forget(it)
+      throw err
+    }
+    if ('skip' in r && r.skip !== undefined) {
+      forget(it)
+      return r
+    }
+    const done = r as CompactResult
+    if (own) void own.end(done).catch(() => undefined)
+    else {
+      it.endedAt = await $.clock.now()
+      void afterCompaction?.({ source: e.trigger, tokensBefore: done.tokensBefore, tokensAfter: done.tokensAfter }).catch(() => undefined)
+    }
+    return r
+  }).catch(($, e, next) => next(e))
+
+
   on('session.start', async ($, e, next) => {
     const started = await next(e)
+    // Session memory (0.4.0): /dashera-compact. Registering again replaces it.
+    try {
+      await $.command.register({
+        name: 'dashera-compact',
+        description: 'Save this session to Dashera, then compact it (report: the last compaction)',
+        argumentHint: '[report]',
+      })
+    } catch {
+      // An engine without registered commands: the owner's words still work.
+    }
+    // Session memory (0.4.0): its closures use this start's $.
+    submitCompactRequest = () => {
+      // Fixed text, no data: a turn that saves the checkpoint, once the
+      // command has answered.
+      $.clock.after(250, () =>
+        void $.prompt
+          .submit({ text: COMPACT_REQUEST_PROMPT })
+          .then(p => {
+            if ((p as { drop?: string }).drop !== undefined) commandWaiting = false
+          })
+          .catch(() => {
+            commandWaiting = false
+          }),
+      )
+    }
+    const later = <T,>(p: Promise<T>, ms: number): Promise<T | 'timeout'> =>
+      Promise.race([p, new Promise<'timeout'>(r => void $.clock.after(ms, () => r('timeout')))])
+    // A call to one of this conversation's Dashera connectors: the one a
+    // save went through, else the one whose check gave the code. Null when
+    // there is none or it failed.
+    const callDashera = async (
+      tool: string,
+      args: Record<string, unknown>,
+      via?: string,
+      direct = false,
+    ): Promise<string | null> => {
+      const prefix = via ?? codePrefix
+      // Only a connector the owner confirmed as Dashera (0.3.17), asked each
+      // time: /dashera-connectors reset takes it back at once.
+      if (!prefix || !trust.trusted.includes(prefix) || pinnedOut(prefix)) return null
+      const server = prefix.replace(/^mcp__/, '').replace(/__$/, '')
+      try {
+        const r = await $.mcp.call(server, tool, args)
+        if (r.isError) return null
+        return r.content.map(b => ((b as { type?: string }).type === 'text' ? (b as { text: string }).text : '')).join('\n')
+      } catch {
+        // Never a permission question while a compaction waits.
+        if (direct) return null
+        try {
+          const r = await $.tool.call({ tool: `${prefix}${tool}` as `mcp__${string}__${string}`, ...args } as {
+            tool: `mcp__${string}__${string}`
+          })
+          return r.deny !== undefined || r.isError ? null : (r.text ?? null)
+        } catch {
+          return null
+        }
+      }
+    }
+    // A1 (round 2): a save through another connector is confirmed through
+    // the poll's proven connector: its resume_work (no newContext, no
+    // confirm) must show the same compaction, still pending, for this
+    // session. 'unknown' when the answer can't be read.
+    confirmSave = async (id: string) => {
+      if (!codePrefix || !sessionCode) return 'unknown'
+      const text = await later(callDashera('resume_work', { session: sessionCode }), 12_000)
+      if (text === 'timeout' || !text) return 'unknown'
+      const fenced = /<dashera_data>\s*([\s\S]*?)\s*<\/dashera_data>/.exec(text)
+      const body = fenced ? fenced[1]! : text
+      let a: { session?: { code?: unknown }; compaction?: { id?: unknown; status?: unknown } }
+      try {
+        a = JSON.parse(body.slice(body.indexOf('{'), body.lastIndexOf('}') + 1)) as typeof a
+      } catch {
+        return 'unknown'
+      }
+      if (safeSessionCode(a.session?.code) !== sessionCode) return 'no'
+      return a.compaction?.id === id && a.compaction?.status === 'pending' ? 'yes' : 'no'
+    }
+    // Before any compaction (0.4.0): Dashera saves the state itself, from
+    // what it already holds (the last checkpoint, the open tasks, the owner
+    // requests), so nothing of the conversation is sent. A few seconds at
+    // most, and whatever the answer the compaction goes on.
+    saveBeforeCompact = async () => {
+      if (!sessionCode || !codeConnected) return
+      const now = await $.clock.now()
+      await later(
+        callDashera(
+          'checkpoint_work',
+          {
+            session: sessionCode,
+            operationKey: `compact-${now.toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+            beforeCompact: true,
+          },
+          undefined,
+          true,
+        ),
+        BEFORE_COMPACT_MS,
+      )
+    }
+    const usageOf = async (breakdown = false) => {
+      try {
+        const u = await later(breakdown ? $.session.usage({ breakdown: 'summary' }) : $.session.usage(), 5000)
+        return u === 'timeout' ? null : u
+      } catch {
+        return null
+      }
+    }
+    const reportCompaction = async (
+      id: string,
+      status: string,
+      extra: Record<string, unknown> = {},
+      via: { prefix?: string; code?: string | null } = {},
+    ) => {
+      const code = via.code ?? sessionCode
+      // Only through the poll's proven connector (A1).
+      if (!code || (via.prefix !== undefined && via.prefix !== codePrefix)) return
+      for (let i = 0; i < 3; i++) {
+        const r = await later(
+          callDashera('resume_work', { session: code, compaction: { id, status, ...extra } }, via.prefix),
+          15_000,
+        )
+        if (r !== 'timeout' && r !== null) return
+      }
+    }
+    // Said plainly when a compaction can't go ahead (0.4.0 review): on the
+    // status line, and to Dashera as failed or vetoed, so nothing sits at
+    // pending.
+    const cannotCompact = (note: string) => {
+      contextNote = `Dashera: ${note}`
+      sayAgain?.()
+    }
+
+    afterCompaction = async c => {
+      const now = await $.clock.now()
+      const code = c.code ?? sessionCode
+      if (c.prefix !== undefined && c.prefix !== codePrefix) c = { ...c, prefix: undefined }
+      const after = await usageOf(true)
+      const tokensAfter = c.tokensAfter ?? after?.context.tokens
+      const mine: CompactionReport = {
+        code,
+        epoch: null,
+        source: c.source,
+        before: c.tokensBefore ?? 'unknown',
+        after: tokensAfter ?? 'unknown',
+        window: after?.context.window ?? 'unknown',
+        split: categorySplit(after?.context.breakdown),
+        dashera: { playbookAndRules: 'unknown', playbook: 'unknown', card: 'unknown' },
+        samples: [],
+      }
+      report = mine
+      sampling = true
+      noticeBaseline = tokensAfter ?? null
+      noticeLast = null
+      contextNote = null
+      sayAgain?.()
+      if (!code) return
+      const op = `ctx-${now.toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+      let answer: string | null = null
+      for (let i = 0; i < 3 && answer === null; i++) {
+        const r = await later(
+          callDashera(
+            'resume_work',
+            {
+            session: code,
+            newContext: true,
+            contextOperation: op,
+            ...(typeof tokensAfter === 'number' ? { contextTokens: tokensAfter } : {}),
+            ...(c.compactionId
+              ? {
+                  compaction: {
+                    id: c.compactionId,
+                    status: 'done',
+                    ...(typeof c.tokensBefore === 'number' ? { tokensBefore: c.tokensBefore } : {}),
+                    ...(typeof tokensAfter === 'number' ? { tokensAfter } : {}),
+                  },
+                }
+              : {}),
+            },
+            c.prefix,
+          ),
+          15_000,
+        )
+        answer = r === 'timeout' ? null : r
+      }
+      const n = parseEpoch(answer ?? undefined)
+      // A second compaction may have ended meanwhile: the later epoch stays.
+      if (n !== null && (report === mine || epoch === null || n > epoch)) epoch = n
+      mine.epoch = n ?? epoch
+      // Only the fixed pointer, never anything Dashera or the session wrote.
+      void $.prompt.submit({ text: pointerPrompt(code, n) }).catch(() => undefined)
+    }
+
+    compactNow = async () => {
+      const p = pendingCompaction
+      if (!p || compacting) return
+      compacting = true
+      const via = { prefix: p.prefix, code: p.code }
+      try {
+        const before = await usageOf()
+        let reported = false
+        let timedOut = false
+        const own = {
+          endedAt: null as number | null,
+          checkpointId: p.checkpointId,
+          end: async (done: CompactResult) => {
+            if (reported) return
+            reported = true
+            own.endedAt = await $.clock.now()
+            if (timedOut) unnamedCompactions.push(own)
+            if (pendingCompaction?.id === p.id) pendingCompaction = null
+            handledCompactions.add(p.id)
+            await afterCompaction?.({
+              source: 'dashera-compact',
+              compactionId: p.id,
+              prefix: p.prefix,
+              code: p.code,
+              tokensBefore: done.tokensBefore ?? before?.context.tokens,
+              tokensAfter: done.tokensAfter,
+            })
+          },
+        }
+        ownCompaction = own
+        unnamedCompactions.push(own)
+        let r: Awaited<ReturnType<typeof $.session.compact>> | 'timeout'
+        let call: Promise<Awaited<ReturnType<typeof $.session.compact>>> | null = null
+        try {
+          call = $.session.compact({ instructions: compactInstructions(p.code, p.checkpointId, p.version) })
+          r = await later(call, COMPACT_TIMEOUT_MS)
+        } catch (err) {
+          forget(own)
+          // An engine without plugin compaction: said at once, never pending.
+          if (err instanceof TypeError) {
+            pendingCompaction = null
+            handledCompactions.add(p.id)
+            cannotCompact('this app cannot compact from a plugin; checkpoint saved, run /compact yourself')
+            await reportCompaction(p.id, 'failed', { detail: 'compact_unavailable' }, via)
+            return
+          }
+          // Rejected (a turn running): never forced, tried at the next turn ends.
+          p.tries += 1
+          if (p.tries >= COMPACT_TRIES) {
+            pendingCompaction = null
+            handledCompactions.add(p.id)
+            cannotCompact('compaction was refused; checkpoint saved')
+            await reportCompaction(p.id, 'failed', { detail: String(err instanceof Error ? err.message : err).slice(0, 160) }, via)
+          }
+          return
+        }
+        pendingCompaction = null
+        handledCompactions.add(p.id)
+        if (r === 'timeout') {
+          timedOut = true
+          forget(own)
+          cannotCompact('compaction did not answer; checkpoint saved')
+          // Hung, so it names no SessionStart. It can still end: then it is reported done, with this id.
+          void call
+            .then(late => ('skip' in late && typeof late.skip === 'string' ? forget(own) : own.end(late as CompactResult)))
+            .catch(() => forget(own))
+          await reportCompaction(p.id, 'unknown', { detail: 'no answer within 10 minutes' }, via)
+          return
+        }
+        if ('skip' in r && typeof r.skip === 'string') {
+          forget(own)
+          cannotCompact('compaction was vetoed; checkpoint saved')
+          await reportCompaction(p.id, 'vetoed', { detail: r.skip.slice(0, 160) }, via)
+          return
+        }
+        await own.end(r as CompactResult)
+      } finally {
+        compacting = false
+      }
+    }
+
+    memoryTurnStart = text => {
+      const commands = commandWaiting && !nextTurnForeign && text.includes(COMPACT_REQUEST_PROMPT)
+      if (commands) commandWaiting = false
+      ownerTurn = nextTurnOwner || commands
+      nextTurnOwner = false
+      nextTurnForeign = false
+    }
+    memoryAfterCall = async (e, callNext, r) => {
+      try {
+        const s = splitMcpName(e.tool)
+        const origin = (callNext as { origin?: { plugin?: string } }).origin
+        if (!s || origin?.plugin === $.plugin.name) return r
+        const args = e as unknown as Record<string, unknown>
+        const isSave = s.tool === 'checkpoint_work' && args.compactAfter === true
+        // The poll's proven connector, or (a save only) another one whose
+        // save is then confirmed through it. A connector the engine says is
+        // another server than Dashera is never used.
+        const isPoll = !!codePrefix && s.prefix === codePrefix
+        if (pinnedOut(s.prefix) || (!isPoll && !isSave)) {
+          if (isSave) cannotCompact('that connector is not Dashera; not compacting')
+          return r
+        }
+        const text = (r as { text?: string }).text
+        const failed = (r as { isError?: boolean; deny?: string }).isError === true || (r as { deny?: string }).deny !== undefined
+        // Dashera's own answers in the new context, by size only.
+        if (isPoll && report && sampling && !failed && typeof text === 'string') {
+          if (s.tool === 'check_in' && report.dashera.playbookAndRules === 'unknown') {
+            const owner = /<from_your_owner>[\s\S]*?<\/from_your_owner>/.exec(text)
+            report.dashera.playbookAndRules = owner ? owner[0].length : 'unknown'
+          }
+          if (s.tool === 'get_playbook' && report.dashera.playbook === 'unknown') report.dashera.playbook = text.length
+          if (s.tool === 'resume_work' && report.dashera.card === 'unknown' && /"delivery"\s*:\s*"full"/.test(text)) report.dashera.card = text.length
+        }
+        if (!isSave) return r
+        const confirmed = failed ? null : parseCheckpointAnswer(text)
+        // This conversation's own session only (A2): a save under another
+        // session's code (a sibling's) never arms a compaction here.
+        const named = safeSessionCode(args.session)
+        const savedAs = sessionCode && (named === null || named === sessionCode) ? sessionCode : null
+        // Reports only through the poll's proven connector, and only for a save
+        // made through it: another connector's compaction id is unproven.
+        const via = { prefix: codePrefix ?? undefined, code: named ?? sessionCode }
+        const report2 = (id: string, status: string, extra: Record<string, unknown>) =>
+          isPoll ? reportCompaction(id, status, extra, via) : Promise.resolve()
+        if (!confirmed || !confirmed.checkpointId || !confirmed.compactionId || confirmed.compactionStatus !== 'pending') {
+          // No confirmation, no compaction.
+          if (!confirmed || confirmed.compactionStatus !== 'not_supported') {
+            contextNote = 'Dashera: checkpoint not confirmed, not compacting'
+            sayAgain?.()
+          }
+          return r
+        }
+        if (handledCompactions.has(confirmed.compactionId)) return r
+        if (pendingCompaction?.id === confirmed.compactionId) return r
+        const byOwner = e.agentId === undefined && ownerTurn
+        if (!byOwner) {
+          handledCompactions.add(confirmed.compactionId)
+          void report2(confirmed.compactionId, 'vetoed', {
+            detail: e.agentId !== undefined ? 'not_owner: a subagent asked' : 'not_owner: the turn was not started by the owner',
+          })
+          return r
+        }
+        // The repeat's no-op answer names a pending one this copy never
+        // armed (an earlier copy, or a save that never reached here): it can't
+        // run, so it is reported failed, never left pending, and said plainly.
+        if (confirmed.version === null) {
+          handledCompactions.add(confirmed.compactionId)
+          cannotCompact('an earlier compaction never ran; it is cleared, ask again')
+          void report2(confirmed.compactionId, 'failed', { detail: 'never_armed' })
+          return r
+        }
+        if (!savedAs) {
+          handledCompactions.add(confirmed.compactionId)
+          cannotCompact(
+            named && named !== sessionCode
+              ? `the save named ${named}, not this session; not compacting`
+              : 'could not tell which session saved; not compacting',
+          )
+          void report2(confirmed.compactionId, 'vetoed', {
+            detail: named && named !== sessionCode ? 'other_session: saved under another session code' : 'no_session_code',
+          })
+          return r
+        }
+        const candidate = { id: confirmed.compactionId, checkpointId: confirmed.checkpointId, version: confirmed.version, code: savedAs }
+        if (!isPoll) {
+          // Confirmed through the proven connector before it arms (A1).
+          const seen = (await confirmSave?.(candidate.id)) ?? 'unknown'
+          if (seen === 'no') {
+            handledCompactions.add(candidate.id)
+            cannotCompact('that save is not in this session\'s Dashera; not compacting')
+            return r
+          }
+          if (seen === 'unknown') {
+            unconfirmedSave = { ...candidate, tries: 1 }
+            cannotCompact("couldn't check that save with Dashera yet; trying again")
+            return r
+          }
+        }
+        pendingCompaction = { ...candidate, tries: 0, prefix: codePrefix! }
+      } catch {
+        // Never in the way of the call's own result.
+      }
+      return r
+    }
+    // Stopped while the save's turn still ran: the compaction it asked for
+    // is off too. One refused at an earlier turn's end still waits.
+    memoryTurnStopped = () => {
+      const p = pendingCompaction && pendingCompaction.tries === 0 && !compacting ? pendingCompaction : null
+      const u = unconfirmedSave?.tries === 1 ? unconfirmedSave : null
+      if (!p && !u) return
+      cannotCompact('you stopped the turn; checkpoint saved, not compacting')
+      if (u) {
+        unconfirmedSave = null
+        handledCompactions.add(u.id)
+      }
+      if (p) {
+        pendingCompaction = null
+        handledCompactions.add(p.id)
+        void reportCompaction(p.id, 'vetoed', { detail: 'stopped: the turn was interrupted' }, { prefix: p.prefix, code: p.code })
+      }
+    }
+    memoryAfterTurn = async () => {
+      if (running.size > 0) return
+      try {
+        // A save through another connector not confirmed yet (A1, low 3):
+        // asked again here, up to COMPACT_TRIES times.
+        if (unconfirmedSave && !pendingCompaction) {
+          const u = unconfirmedSave
+          const seen = (await confirmSave?.(u.id)) ?? 'unknown'
+          if (seen === 'yes') {
+            unconfirmedSave = null
+            pendingCompaction = { id: u.id, checkpointId: u.checkpointId, version: u.version, code: u.code, tries: 0, prefix: codePrefix! }
+            contextNote = null
+            sayAgain?.()
+          } else if (seen === 'no' || u.tries + 1 >= COMPACT_TRIES) {
+            unconfirmedSave = null
+            handledCompactions.add(u.id)
+            cannotCompact(seen === 'no' ? "that save is not in this session's Dashera; not compacting" : "couldn't check that save with Dashera; not compacting, ask again")
+          } else {
+            u.tries += 1
+          }
+        }
+        if (pendingCompaction) {
+          await compactNow?.()
+          return
+        }
+        const u = await usageOf()
+        const tokens = u?.context.tokens ?? null
+        if (tokens === null) return
+        if (report && sampling && typeof report.after === 'number') {
+          report.samples.push(tokens)
+          if (report.samples.length >= GROWTH_TURNS) sampling = false
+        }
+        const window = u?.context.window ?? null
+        if (noticeDue(tokens, window, noticeBaseline, noticeLast)) {
+          noticeLast = tokens
+          contextNote = noticeText(tokens, u?.context.percent ?? null)
+          sayAgain?.()
+        }
+      } catch {
+        // The size is unknown this time; nothing is shown.
+      }
+    }
+
     // Another start in this load (0.3.8): the interval already runs; never a
     // second one beside it.
     if (interval) return started
@@ -1356,6 +2100,18 @@ export const register: Register = on => {
       const found = lastCustomTitle(text)
       if (found) title = found
     }
+    // Context size (0.4.0): the end of the same file, numbers only.
+    const readContext = async () => {
+      transcript ??= await findTranscript()
+      if (!transcript) return
+      const tail = await within(
+        $.process.run(['tail', '-c', String(CONTEXT_TAIL_BYTES), transcript], { timeoutMs: 3000 }),
+        4000,
+      )
+      if (!tail || tail.exitCode !== 0) return
+      const found = lastContextTokens(tail.stdout)
+      if (found !== null) contextTokens = found
+    }
     // The status line (0.3.8: with the latest prompt's submit result for
     // SUBMIT_SHOWN_MS, so a copy whose prompts go nowhere shows it).
     let shown: string | null = null
@@ -1363,7 +2119,11 @@ export const register: Register = on => {
     let submitClear: Timer | null = null
     const say = (text: string) => {
       shown = text
-      void $.ui.status(submitNote ? `${text} · ${submitNote}` : text)
+      const parts = [text, ...(contextNote ? [contextNote] : []), ...(submitNote ? [submitNote] : [])]
+      void $.ui.status(parts.join(' · '))
+    }
+    sayAgain = () => {
+      if (shown) say(shown)
     }
     // The lease's writes; null when $.state can't be read (then this copy
     // checks as it always did).
@@ -1542,7 +2302,7 @@ export const register: Register = on => {
         $.ui.log(`Live on Dashera: ${migratedNote(pick)}`)
       }
     }
-    // Ask the owner about each unconfirmed connector, one dialog at a time,
+    // Ask the owner about each unconfirmedSave connector, one dialog at a time,
     // never during a turn, never where nobody can answer, and not while
     // another conversation on this computer asked within TRUST_ASK_FRESH_MS.
     confirmConnectors = async (pending: string[], force = false) => {
@@ -1622,9 +2382,13 @@ export const register: Register = on => {
           where.sessionId = idNow
           transcript = null
           titleReadAt = Number.NEGATIVE_INFINITY
+          contextReadAt = Number.NEGATIVE_INFINITY
+          contextTokens = null
+          lastSentContext = null
           lastSentTitle = null
           sessionCode = null
           codePrefix = null
+          unconfirmedSave = null
           codeConnected = false
         }
         // Resumed in a new process: the id this conversation itself last
@@ -1662,8 +2426,14 @@ export const register: Register = on => {
         connectors = checkedConnectors(offered, trust)
         const found = wakeTools(tools, lastGood).filter(t => {
           const p = mcpPrefix(t.name)
-          return p !== null && connectors.has(p)
+          // Nor one the engine says is another server than Dashera.
+          return p !== null && connectors.has(p) && !pinnedOut(p)
         })
+        // Context size (0.4.0): read only for a Dashera that takes it.
+        if (found.some(takesContext) && at - contextReadAt >= CONTEXT_REFRESH_MS) {
+          contextReadAt = at
+          await readContext()
+        }
         // The confirmed connectors' prefixes, so their calls read "Using
         // Dashera": rebuilt each check, so a forgotten one drops out.
         dasheraPrefixes.clear()
@@ -1694,7 +2464,7 @@ export const register: Register = on => {
         // covers the tool (found by the HG agent, 2 Nov). With two Dashera
         // connectors only one may be allowed, so try each, the last one that
         // answered first.
-        const ask = async (name: string, extra: Record<string, string | boolean>): Promise<Reply> => {
+        const ask = async (name: string, extra: Record<string, string | boolean | number>): Promise<Reply> => {
           const server = name.replace(/^mcp__/, '').replace(/__wake_status$/, '')
           try {
             const r = await $.mcp.call(server, 'wake_status', extra)
@@ -1724,7 +2494,7 @@ export const register: Register = on => {
         // inside one tick; the next tick asks again.
         const TIMED_OUT: Reply = { text: 'timed out', failed: true }
         const askWithin = async (name: string, extra: Record<string, string | boolean | number>) =>
-          (await within(ask(name, extra as Record<string, string | boolean>), 'waitSeconds' in extra ? WAIT_TIMEOUT_MS : 12_000)) ?? TIMED_OUT
+          (await within(ask(name, extra), 'waitSeconds' in extra ? WAIT_TIMEOUT_MS : 12_000)) ?? TIMED_OUT
         let answer: Answer | null = null
         let refused: Reply | undefined
         // The conversation's title goes with the details, when it changed.
@@ -1738,6 +2508,9 @@ export const register: Register = on => {
         const deliveredValue = standingDown ? null : deliveredPending
         const resultValue = standingDown ? null : deliveryPending
         // Activity (0.3.7): only beside a running turn's start, never "none".
+        const contextValue = standingDown
+          ? null
+          : contextToSend(contextTokens, lastSentContext, lastSentContextAt, at)
         const activityValue =
           turnValue && turnValue !== 'none' && activity && activity.at >= runningSince ? activity : null
         let reported: { turn: string | null; delivered: string | null; result: DeliveryResult | null } | null = null
@@ -1766,6 +2539,7 @@ export const register: Register = on => {
             ...(isBroken ? { deliveryBroken: true } : {}),
             ...(wait ? { waitSeconds: WAIT_SECONDS } : {}),
             ...(wait && knownMarker ? { knownMarker } : {}),
+            ...(sendWhere && contextValue !== null && takesContext(t) ? { contextTokens: contextValue } : {}),
           }
           holding = wait
           let reply = await askWithin(t.name, prev ? { ...base, previousSessionId: prev } : base).finally(() => {
@@ -1815,6 +2589,11 @@ export const register: Register = on => {
           if (reported.turn) turnSent = reported.turn
           if (reported.delivered && deliveredPending === reported.delivered) deliveredPending = null
           if (reported.result && deliveryPending === reported.result) deliveryPending = null
+        }
+        // Dashera got the context size: sent again only when it moves.
+        if (answer && reported && contextValue !== null && found.some(t => t.name === lastGood && takesContext(t))) {
+          lastSentContext = contextValue
+          lastSentContextAt = at
         }
         if (!answer) {
           // Say why, and what to allow, instead of going quiet.
