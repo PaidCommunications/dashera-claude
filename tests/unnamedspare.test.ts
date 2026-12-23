@@ -8,7 +8,10 @@ import {
   resumedFrom,
   topLevelSessionId,
   transcriptSessionIds,
+  SCAN_SLOW_MAX,
+  scanOrder,
   SPARE_STATUS,
+  STUCK_CHECK_MS,
   STUCK_TURN_MS,
   turnIsLive,
   WAITING_MAX_MS,
@@ -106,6 +109,146 @@ test('a fork heard at SessionStart carries nothing over, even with its transcrip
   await clock.advance(6_000 + POLL_MS)
   expect(checks.length).toBeGreaterThanOrEqual(1)
   for (const c of checks) expect(c['previousSessionId']).toBeUndefined()
+})
+
+// What the connector answers once a check has connected, with ids it can change.
+function forkable(on: On, checks: Check[], connects: () => boolean = () => true) {
+  let id = 'conv-parent'
+  on('session.id', () => ({ value: id }))
+  on('classic.SessionStart', () => ({}))
+  on('fs.exists', () => ({ value: false }))
+  on('fs.list', () => ({ value: [] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: '/Users/j/crm' }))
+  on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description: DESC }]) }))
+  on('ui.status', () => ({ value: undefined }))
+  on('tool.call', { tool: TOOL }, (_, e) => {
+    checks.push({ ...(e as unknown as Check) })
+    const text = JSON.stringify(
+      connects()
+        ? { pending: false, marker: null, connected: true, session: { code: 'S-2AFF27', name: 'CRM' } }
+        : { pending: false, marker: null, connected: false },
+    )
+    return { result: [{ type: 'text', text }], text }
+  })
+  return { to: (next: string) => (id = next) }
+}
+const sentFrom = (checks: Check[], id: string) =>
+  checks.filter(c => (c['input'] as Check | undefined)?.['sessionId'] === id || c['sessionId'] === id)
+const previousOf = (c: Check) => ((c['input'] as Check | undefined) ?? c)['previousSessionId']
+
+test('a fork heard while connected never names its parent (Gipity 318455a0 point 1)', async ($, on) => {
+  const clock = mock.clock(on)
+  storeOf(on, {})
+  stateOf(on)
+  mock.env(on, { HOME: '/Users/j' })
+  const checks: Check[] = []
+  const session = forkable(on, checks)
+  await $.session.start({ cwd: '/Users/j/crm', surface: 'desktop', isInteractive: true })
+  await clock.advance(6_000 + POLL_MS)
+  // Connected as the parent.
+  expect(sentFrom(checks, 'conv-parent').length).toBeGreaterThanOrEqual(1)
+  // The fork is heard, then the process goes on under the fork's id.
+  await $.classic.SessionStart({ source: 'fork', session_id: 'conv-forked' } as never)
+  session.to('conv-forked')
+  await clock.advance(3 * POLL_MS)
+  const forked = sentFrom(checks, 'conv-forked')
+  expect(forked.length).toBeGreaterThanOrEqual(1)
+  for (const c of forked) expect(previousOf(c)).toBeUndefined()
+})
+
+test('the id changing before the fork is heard: what was pending for the parent is dropped (Gipity 318455a0 point 1)', async ($, on) => {
+  const clock = mock.clock(on)
+  storeOf(on, {})
+  stateOf(on)
+  mock.env(on, { HOME: '/Users/j' })
+  const checks: Check[] = []
+  // Dashera stops connecting once the id has changed, so the id to carry
+  // over stays pending, as it does until a check connects.
+  let connects = true
+  const session = forkable(on, checks, () => connects)
+  await $.session.start({ cwd: '/Users/j/crm', surface: 'desktop', isInteractive: true })
+  await clock.advance(6_000 + POLL_MS)
+  connects = false
+  session.to('conv-forked')
+  await clock.advance(2 * POLL_MS)
+  // Not yet known to be a fork: it reads as the same conversation going on.
+  const early = sentFrom(checks, 'conv-forked')
+  expect(early.length).toBeGreaterThanOrEqual(1)
+  expect(previousOf(early[0]!)).toBe('conv-parent')
+  await $.classic.SessionStart({ source: 'fork', session_id: 'conv-forked' } as never)
+  const heardAt = checks.length
+  await clock.advance(3 * POLL_MS)
+  const after = checks.slice(heardAt)
+  expect(after.length).toBeGreaterThanOrEqual(1)
+  for (const c of after) expect(previousOf(c)).toBeUndefined()
+})
+
+test('a fork event that names no id, with no change of id, does not stop a later resume carrying its session over', async ($, on) => {
+  const clock = mock.clock(on)
+  storeOf(on, {})
+  stateOf(on)
+  mock.env(on, { HOME: '/Users/j' })
+  const checks: Check[] = []
+  const session = forkable(on, checks)
+  await $.session.start({ cwd: '/Users/j/crm', surface: 'desktop', isInteractive: true })
+  await clock.advance(6_000 + POLL_MS)
+  await $.classic.SessionStart({ source: 'fork', session_id: '' } as never)
+  await clock.advance(2 * POLL_MS)
+  await $.classic.SessionStart({ source: 'resume', session_id: 'conv-resumed' } as never)
+  session.to('conv-resumed')
+  await clock.advance(2 * POLL_MS)
+  const resumed = sentFrom(checks, 'conv-resumed')
+  expect(resumed.length).toBeGreaterThanOrEqual(1)
+  expect(previousOf(resumed[0]!)).toBe('conv-parent')
+})
+
+test('a fork whose event names no id: the next id is the fork, and names no parent', async ($, on) => {
+  const clock = mock.clock(on)
+  storeOf(on, {})
+  stateOf(on)
+  mock.env(on, { HOME: '/Users/j' })
+  const checks: Check[] = []
+  const session = forkable(on, checks)
+  await $.session.start({ cwd: '/Users/j/crm', surface: 'desktop', isInteractive: true })
+  await clock.advance(6_000 + POLL_MS)
+  // (The test engine fills in an id of its own unless one is given.)
+  await $.classic.SessionStart({ source: 'fork', session_id: '' } as never)
+  session.to('conv-forked')
+  await clock.advance(3 * POLL_MS)
+  const forked = sentFrom(checks, 'conv-forked')
+  expect(forked.length).toBeGreaterThanOrEqual(1)
+  for (const c of forked) expect(previousOf(c)).toBeUndefined()
+})
+
+test('a resume in the same process still names the id it continues, also after an earlier fork (Gipity 318455a0 point 1)', async ($, on) => {
+  const clock = mock.clock(on)
+  storeOf(on, {})
+  stateOf(on)
+  mock.env(on, { HOME: '/Users/j' })
+  const checks: Check[] = []
+  const session = forkable(on, checks)
+  await $.session.start({ cwd: '/Users/j/crm', surface: 'desktop', isInteractive: true })
+  await clock.advance(6_000 + POLL_MS)
+  // Plain resume: the same conversation goes on under a new id.
+  await $.classic.SessionStart({ source: 'resume', session_id: 'conv-resumed' } as never)
+  session.to('conv-resumed')
+  await clock.advance(2 * POLL_MS)
+  const resumed = sentFrom(checks, 'conv-resumed')
+  expect(resumed.length).toBeGreaterThanOrEqual(1)
+  expect(previousOf(resumed[0]!)).toBe('conv-parent')
+  // A fork, then a resume of that fork under yet another id: the resume
+  // carries the fork's session over, and the fork's mark does not stop it.
+  await $.classic.SessionStart({ source: 'fork', session_id: 'conv-forked' } as never)
+  session.to('conv-forked')
+  await clock.advance(2 * POLL_MS)
+  for (const c of sentFrom(checks, 'conv-forked')) expect(previousOf(c)).toBeUndefined()
+  await $.classic.SessionStart({ source: 'resume', session_id: 'conv-later' } as never)
+  session.to('conv-later')
+  await clock.advance(2 * POLL_MS)
+  const later = sentFrom(checks, 'conv-later')
+  expect(later.length).toBeGreaterThanOrEqual(1)
+  expect(previousOf(later[0]!)).toBe('conv-forked')
 })
 
 // A session-scoped state (both keys), as the engine keeps it across reloads.
@@ -219,37 +362,135 @@ test('a spare process checks nothing and claims no code until its conversation s
   expect(checks.length).toBeGreaterThanOrEqual(1)
 })
 
-test('a slow spare-window scan never overlaps the next tick\'s (Gipity 6811cc2e point 2)', async ($, on) => {
-  const clock = mock.clock(on)
-  storeOf(on, {})
-  mock.env(on, { HOME: '/Users/j' })
-  // 40 project folders whose files never answer: each look waits out its
-  // 1 s limit, so one scan takes over 40 s, longer than a tick (30 s).
-  on('fs.exists', () => new Promise(() => {}))
+// A spare window over project folders whose files never answer: each look
+// waits out its 1 s limit. What was asked, and when, with the folder lists.
+function slowFolders(on: On, clock: { now(): number }, count: number) {
+  const pad = (i: number) => `p${String(i).padStart(3, '0')}`
+  const asked: { at: number; name: string }[] = []
   const listedAt: number[] = []
+  on('fs.exists', (_, e) => {
+    const m = /\/projects\/(p\d+)\//.exec((e as { path: string }).path)
+    if (m) asked.push({ at: clock.now(), name: m[1]! })
+    return new Promise(() => {})
+  })
   on('fs.list', () => {
     listedAt.push(clock.now())
-    return { value: Array.from({ length: 40 }, (_, i) => ({ name: `p${i}`, kind: 'dir' })) }
+    return { value: Array.from({ length: count }, (_, i) => ({ name: pad(i), kind: 'dir' })) }
   })
-  on('session.id', () => ({ value: 'spare-conv' }))
-  // With 0.3.21's stuck-check replacement: a scan that is slow but does
-  // come back is not a stuck check. A spare window never reaches a check,
-  // so its turn is counted from when the scan began, not from the last
-  // check (there was none).
+  return { asked, listedAt, pad }
+}
+function logsOf(on: On) {
   const logs: string[] = []
   on('ui.log', (_, e) => {
     logs.push(String((e as { text?: unknown }).text ?? ''))
     return { value: undefined }
   })
+  return logs
+}
+
+test('a slow spare-window scan never overlaps the next tick\'s (Gipity 6811cc2e point 2)', async ($, on) => {
+  const clock = mock.clock(on)
+  storeOf(on, {})
+  mock.env(on, { HOME: '/Users/j' })
+  // 40 folders, a second each: more than a tick (30 s) to get through.
+  const { asked, listedAt, pad } = slowFolders(on, clock, 40)
+  on('session.id', () => ({ value: 'spare-conv' }))
+  // With 0.3.21's stuck-check replacement: a scan that is slow but does
+  // come back is not a stuck check.
+  const logs = logsOf(on)
   const checks: Check[] = []
   connector(on, checks, () => '/Users/j/.claude-spares/spare-pf5Yaf')
   await $.session.start({ cwd: '/Users/j/.claude-spares/spare-pf5Yaf', surface: 'desktop', isInteractive: true })
   await clock.advance(6_000 + 6 * POLL_MS)
   expect(checks).toHaveLength(0)
   expect(logs.filter(l => /never finished/.test(l))).toHaveLength(0)
-  expect(listedAt.length).toBeGreaterThanOrEqual(2)
-  // Each scan starts only after the one before it ended (2 s + 40 x 1 s).
-  for (let i = 1; i < listedAt.length; i++) expect(listedAt[i]! - listedAt[i - 1]!).toBeGreaterThanOrEqual(40_000)
+  expect(listedAt.length).toBeGreaterThanOrEqual(3)
+  // One folder at a time: each is asked only once the one before it has
+  // waited out its second, across looks too.
+  for (let i = 1; i < asked.length; i++) expect(asked[i]!.at - asked[i - 1]!.at).toBeGreaterThanOrEqual(1_000)
+  // Each look is short, and the next goes on where it stopped: the folders
+  // come in order, round and round, none skipped and none begun again early.
+  expect(asked.length).toBeGreaterThan(40)
+  asked.forEach((a, i) => expect(a.name).toBe(pad(i % 40)))
+  listedAt.forEach((at, i) => {
+    const until = listedAt[i + 1] ?? Number.POSITIVE_INFINITY
+    expect(asked.filter(a => a.at >= at && a.at < until).length).toBeLessThanOrEqual(SCAN_SLOW_MAX)
+  })
+})
+
+test('150 folders that never answer are all reached, past the stuck-check limit, and no look is replaced (Gipity 318455a0 point 3)', async ($, on) => {
+  const clock = mock.clock(on)
+  storeOf(on, {})
+  mock.env(on, { HOME: '/Users/j' })
+  const { asked, listedAt, pad } = slowFolders(on, clock, 150)
+  on('session.id', () => ({ value: 'spare-conv' }))
+  const logs = logsOf(on)
+  const checks: Check[] = []
+  connector(on, checks, () => '/Users/j/.claude-spares/spare-pf5Yaf')
+  await $.session.start({ cwd: '/Users/j/.claude-spares/spare-pf5Yaf', surface: 'desktop', isInteractive: true })
+  // Well past STUCK_CHECK_MS (95 s): ten ticks of 15 folders reach the last.
+  expect(12 * POLL_MS).toBeGreaterThan(3 * STUCK_CHECK_MS)
+  await clock.advance(6_000 + 12 * POLL_MS)
+  expect(checks).toHaveLength(0)
+  expect(logs.filter(l => /never finished/.test(l))).toHaveLength(0)
+  const seen = new Set(asked.map(a => a.name))
+  expect(seen.has(pad(149))).toBe(true)
+  expect(seen.size).toBe(150)
+  // In order, each folder once before any is asked again.
+  asked.forEach((a, i) => expect(a.name).toBe(pad(i % 150)))
+  // Never two looks going through the folders together.
+  for (let i = 1; i < asked.length; i++) expect(asked[i]!.at - asked[i - 1]!.at).toBeGreaterThanOrEqual(1_000)
+  expect(listedAt.length).toBeGreaterThanOrEqual(10)
+})
+
+test('the look goes on after the folder last looked in, and round to it again', () => {
+  expect(scanOrder(['a', 'b', 'c'], null)).toEqual(['a', 'b', 'c'])
+  expect(scanOrder(['a', 'b', 'c'], 'a')).toEqual(['b', 'c', 'a'])
+  expect(scanOrder(['a', 'b', 'c'], 'c')).toEqual(['a', 'b', 'c'])
+  // The folder last looked in is gone: go on from where it would stand.
+  expect(scanOrder(['a', 'c', 'd'], 'b')).toEqual(['c', 'd', 'a'])
+  expect(scanOrder([], 'b')).toEqual([])
+  // 15 looks of a second each, with the rest of a check's start-up, stay far
+  // below the limit at which a check is replaced as stuck.
+  expect(SCAN_SLOW_MAX * 1_000 + 30_000).toBeLessThan(STUCK_CHECK_MS)
+})
+
+test('a spare window whose folder is never answered is known from the start-up event, and checks nothing (Gipity 318455a0 point 2)', async ($, on) => {
+  const clock = mock.clock(on)
+  storeOf(on, {})
+  mock.env(on, { HOME: '/Users/j' })
+  on('fs.exists', () => ({ value: false }))
+  on('fs.list', () => ({ value: [] }))
+  on('session.id', () => ({ value: 'spare-conv' }))
+  const statuses: string[] = []
+  const checks: Check[] = []
+  // session.cwd never answers at all.
+  connector(on, checks, () => new Promise(() => {}) as never, statuses)
+  await $.session.start({ cwd: '/spare-Z4zU65', surface: 'desktop', isInteractive: true })
+  await clock.advance(6_000 + 4 * POLL_MS)
+  expect(checks).toHaveLength(0)
+  expect(statuses).toContain(SPARE_STATUS)
+})
+
+test('the start-up folder is used only until the session answers, and is never sent whole (Gipity 318455a0 point 2)', async ($, on) => {
+  const clock = mock.clock(on)
+  storeOf(on, {})
+  mock.env(on, { HOME: '/Users/j' })
+  on('fs.exists', () => ({ value: false }))
+  on('fs.list', () => ({ value: [] }))
+  on('session.id', () => ({ value: 'conv-1' }))
+  const checks: Check[] = []
+  // The event names a spare folder; the session's own answer is a project.
+  connector(on, checks, () => '/Users/j/private-path/crm')
+  await $.session.start({ cwd: '/Users/j/.claude-spares/spare-pf5Yaf', surface: 'desktop', isInteractive: true })
+  await clock.advance(6_000 + 2 * POLL_MS)
+  expect(checks.length).toBeGreaterThanOrEqual(1)
+  for (const c of checks) {
+    const sent = JSON.stringify(c)
+    expect(sent).not.toContain('private-path')
+    expect(sent).not.toContain('.claude-spares')
+    expect(sent).not.toContain('spare-pf5Yaf')
+  }
 })
 
 test('a prompt in a spare-folder window counts as a conversation', async ($, on) => {

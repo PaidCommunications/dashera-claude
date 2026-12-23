@@ -642,6 +642,26 @@ export function isSpareFolder(folder: string | null | undefined): boolean {
   return /^spare-[A-Za-z0-9]+$/.test(base)
 }
 
+/**
+ * Looks into project folders that get no answer in time, at most this many
+ * in one go (0.3.22, Gipity 318455a0): each waits out a second, and a look
+ * through 150 such folders outlasted the stuck-check limit, was replaced and
+ * began again from the first folder, never reaching the last. Far below
+ * STUCK_CHECK_MS, so a look is never replaced for being long.
+ */
+export const SCAN_SLOW_MAX = 15
+/**
+ * The folders to look in, going on after the one last looked in and round
+ * to it again: `names` sorted, `after` the last one done (null: from the
+ * start; one no longer there: from where it would stand).
+ */
+export function scanOrder(names: readonly string[], after: string | null): string[] {
+  if (after === null) return [...names]
+  const i = names.findIndex(n => n > after)
+  const from = i === -1 ? 0 : i
+  return [...names.slice(from), ...names.slice(0, from)]
+}
+
 /** The status line while a spare process waits for its conversation. */
 export const SPARE_STATUS = 'Live on Dashera: waiting for a conversation in this window'
 
@@ -1203,6 +1223,10 @@ export const register: Register = on => {
   let previousId: string | null = null
   let previousSince = 0
   let endedBy: string | null = null
+  // A fork or a /clear heard in this process (0.3.22, Gipity 318455a0): the
+  // id the new conversation runs under, or null when the event named none
+  // (then the next change of id is it). Nothing is carried into that id.
+  let startedNew: { sessionId: string | null } | null = null
   // A resume in a new process (0.3.1): its transcript, read once for the
   // ids it continues. From 0.3.18 every load reads it once, resumed or not:
   // a plugin that loads after the engine's SessionStart never hears
@@ -1374,6 +1398,8 @@ export const register: Register = on => {
     permissionMode = permissionModeOf(e) ?? permissionMode
     if (c.source === 'resume') {
       resumed = true
+      // A resume goes on with its conversation, whatever was forked before.
+      startedNew = null
       if (typeof c.transcript_path === 'string' && c.transcript_path) resumedTranscript = c.transcript_path
     } else if (c.source && c.source !== 'startup') {
       // A fork or a /clear is a new conversation, whatever its transcript
@@ -1382,6 +1408,9 @@ export const register: Register = on => {
       resumed = false
       const sid = (e as { session_id?: unknown }).session_id
       const mark = { sessionId: typeof sid === 'string' && sid ? sid : null, at: Date.now() }
+      // Known to this process at once: the id may change before the state
+      // below is written, and a check then must not name the parent.
+      startedNew = { sessionId: mark.sessionId }
       await Promise.race([
         $.state.set(NEW_CONVERSATION, mark).catch(() => undefined),
         new Promise(r => $.clock.after(2000, () => r(undefined))),
@@ -1590,7 +1619,11 @@ export const register: Register = on => {
       ])
     // For the transcript's path (rename sync): the whole working folder
     // and the home folder. Neither is sent anywhere.
-    let cwdFull: string | null = null
+    // The folder the start-up event names stands in until the session's own
+    // answer arrives (Gipity 318455a0): a spare window whose folder is never
+    // answered is still known as one. Like the answer, it is never sent.
+    const startCwd = (e as { cwd?: unknown }).cwd
+    let cwdFull: string | null = typeof startCwd === 'string' && startCwd ? startCwd : null
     let home: string | null = null
     const gather = async () => {
       const id = await within($.session.id(), 3000)
@@ -1629,19 +1662,47 @@ export const register: Register = on => {
     // first message), and its tail read at most every TITLE_REFRESH_MS.
     let transcript: string | null = null
     let titleReadAt = Number.NEGATIVE_INFINITY
-    const findTranscript = async (): Promise<string | null> => {
+    // Where the look through the project folders goes on from (0.3.22,
+    // Gipity 318455a0): the folder last looked in, and for which id. A look
+    // that ran out of its allowance, or was replaced, is taken up there the
+    // next time, so a long list is got through and never begun again.
+    let scanAfter: string | null = null
+    let scanFor: string | null = null
+    // `mine` is the check this look belongs to: once that check is replaced
+    // the look stops, so two never go through the folders together.
+    const findTranscript = async (mine: () => boolean = () => true): Promise<string | null> => {
       if (!where.sessionId || !cwdFull || !home) return null
-      const expected = transcriptPath(home, cwdFull, where.sessionId)
+      const id = where.sessionId
+      const expected = transcriptPath(home, cwdFull, id)
       if (await within($.fs.exists(expected), 2000)) return expected
+      if (!mine()) return null
       // Another folder spelling (a link, another version): look for the
       // file by this conversation's id under ~/.claude/projects.
       const root = `${home}/.claude/projects`
-      const dirs = (await within($.fs.list(root), 3000)) ?? []
-      for (const d of dirs) {
-        if (d.kind !== 'dir') continue
-        const p = `${root}/${d.name}/${where.sessionId}.jsonl`
-        if (await within($.fs.exists(p), 1000)) return p
+      const names = ((await within($.fs.list(root), 3000)) ?? [])
+        .filter(d => d.kind === 'dir')
+        .map(d => d.name)
+        .sort()
+      if (!mine()) return null
+      if (scanFor !== id) {
+        scanFor = id
+        scanAfter = null
       }
+      const order = scanOrder(names, scanAfter)
+      let slow = 0
+      for (const name of order) {
+        if (!mine()) return null
+        const there = await within($.fs.exists(`${root}/${name}/${id}.jsonl`), 1000)
+        if (!mine()) return null
+        scanAfter = name
+        if (there) {
+          scanAfter = null
+          return `${root}/${name}/${id}.jsonl`
+        }
+        // No answer in time: only so many of those in one look.
+        if (there === undefined && ++slow >= SCAN_SLOW_MAX) return null
+      }
+      scanAfter = null
       return null
     }
     const readTitle = async () => {
@@ -1929,7 +1990,7 @@ export const register: Register = on => {
           if (!mine()) return false
           if (isSpareFolder(cwdFull ?? where.folder) && !promptSeen) {
             transcript = null
-            const found = await findTranscript()
+            const found = await findTranscript(mine)
             if (!mine()) return false
             if (!found) {
               say(SPARE_STATUS)
@@ -1994,7 +2055,11 @@ export const register: Register = on => {
         if (!mine()) return
         if (idNow && where.sessionId && idNow !== where.sessionId) {
           const from = connectedId ?? where.sessionId
-          if (endedBy !== 'clear' && from !== idNow) {
+          // The id a fork or /clear heard here starts: a new conversation.
+          const fresh = startedNew !== null && (startedNew.sessionId === null || startedNew.sessionId === idNow)
+          if (fresh) {
+            startedNew = { sessionId: idNow }
+          } else if (endedBy !== 'clear' && from !== idNow) {
             previousId = from
             previousSince = at
           }
@@ -2006,6 +2071,13 @@ export const register: Register = on => {
           sessionCode = null
           codePrefix = null
           codeConnected = false
+        }
+        // The fork's own id, whichever was noticed first (the new id or the
+        // event that named it): nothing waits to be carried into it.
+        if (startedNew?.sessionId && startedNew.sessionId === where.sessionId) {
+          previousId = null
+          previousSince = 0
+          resumed = false
         }
         // Resumed in a new process: the id this conversation itself last
         // connected under, read from its own transcript. Never the folder's.
