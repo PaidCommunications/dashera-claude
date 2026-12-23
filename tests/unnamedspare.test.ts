@@ -18,7 +18,7 @@ import {
 } from '../hooks/register'
 import { TRUST_SEED, withCheckIn } from './trust'
 
-// 0.3.18 (Dashera task 02d32084, 19 Dec 2026). A conversation reopened
+// 0.3.22 (Dashera task 02d32084, 19 Dec 2026). A conversation reopened
 // after a restart came back under a new code nobody named, and the Claude
 // app's warm spare process claimed a code of its own with no conversation
 // behind it. A permission prompt shows as "Waiting for you".
@@ -232,11 +232,21 @@ test('a slow spare-window scan never overlaps the next tick\'s (Gipity 6811cc2e 
     return { value: Array.from({ length: 40 }, (_, i) => ({ name: `p${i}`, kind: 'dir' })) }
   })
   on('session.id', () => ({ value: 'spare-conv' }))
+  // With 0.3.21's stuck-check replacement: a scan that is slow but does
+  // come back is not a stuck check. A spare window never reaches a check,
+  // so its turn is counted from when the scan began, not from the last
+  // check (there was none).
+  const logs: string[] = []
+  on('ui.log', (_, e) => {
+    logs.push(String((e as { text?: unknown }).text ?? ''))
+    return { value: undefined }
+  })
   const checks: Check[] = []
   connector(on, checks, () => '/Users/j/.claude-spares/spare-pf5Yaf')
   await $.session.start({ cwd: '/Users/j/.claude-spares/spare-pf5Yaf', surface: 'desktop', isInteractive: true })
   await clock.advance(6_000 + 6 * POLL_MS)
   expect(checks).toHaveLength(0)
+  expect(logs.filter(l => /never finished/.test(l))).toHaveLength(0)
   expect(listedAt.length).toBeGreaterThanOrEqual(2)
   // Each scan starts only after the one before it ended (2 s + 40 x 1 s).
   for (let i = 1; i < listedAt.length; i++) expect(listedAt[i]! - listedAt[i - 1]!).toBeGreaterThanOrEqual(40_000)
@@ -372,7 +382,7 @@ test('a wait counts as a running turn for WAITING_MAX_MS from when it began, wha
 })
 
 test('a Dashera whose answers do not list the waiting label never gets it, whatever its description says', async ($, on) => {
-  // The description names the label, in the very words 0.3.18 matched on.
+  // The description names the label, in the very words an earlier head of this branch matched on.
   // The answer has no `accepts`, as every Dashera before the field: nothing
   // is sent. A description is never what decides (Lead 06eb7794).
   const { clock, calls } = await liveTurn(

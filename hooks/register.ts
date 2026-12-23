@@ -617,7 +617,7 @@ export function activityLabel(tool: string, dasheraPrefixes: Iterable<string> = 
 
 /**
  * The label while the session waits on its person (a permission prompt, a
- * question), 0.3.18 (Dashera task 02d32084). It goes only to a Dashera that
+ * question), 0.3.22 (Dashera task 02d32084). It goes only to a Dashera that
  * said it takes it: its last answer to this copy's check listed
  * "waiting_for_you" under `accepts`. Never read from the tool's description
  * (Lead 06eb7794): that text is written for the model and may be reworded or
@@ -1262,7 +1262,7 @@ export const register: Register = on => {
   // running turn and when it was made (never anything else of the call), and
   // the prefixes of the Dashera connectors this copy checks through.
   let activity: { label: ActivityLabel; at: number } | null = null
-  // A prompt reached this conversation (0.3.18): a spare process has none.
+  // A prompt reached this conversation (0.3.22): a spare process has none.
   let promptSeen = false
   const dasheraPrefixes = new Set<string>()
   // Tool calls in flight (0.3.18): the main loop's calls that started and
@@ -1346,7 +1346,7 @@ export const register: Register = on => {
     }
     return next(e)
   }).catch(($, e, next) => next(e))
-  // Waiting on its person (0.3.18, Dashera task 02d32084): a permission
+  // Waiting on its person (0.3.22, Dashera task 02d32084): a permission
   // prompt or a question during a turn shows as "Waiting for you", and the
   // turn going on again replaces it. Only the state, never what is asked.
   on('session.state', async ($, e, next) => {
@@ -1915,7 +1915,7 @@ export const register: Register = on => {
           if (mine()) polling = false
           return false
         }
-        // The Claude app's spare process (0.3.18): no check, and no code,
+        // The Claude app's spare process (0.3.22): no check, and no code,
         // until a conversation shows itself here. Its folder and id are read
         // again each time, since the spare goes on to serve a conversation.
         if (isSpareFolder(cwdFull ?? where.folder) && !promptSeen) {
@@ -2143,7 +2143,7 @@ export const register: Register = on => {
         // The conversation's title goes with the details, when it changed.
         const sending = titleToSend(title, lastSentTitle)
         const extra = sendWhere ? { ...where, ...(sending ? { title: sending } : {}) } : {}
-        // Still waiting on its person (0.3.18): the label is true now, so it
+        // Still waiting on its person (0.3.22): the label is true now, so it
         // stays fresh in Dashera (a minute) however long the prompt waits.
         if (activity?.label === WAITING_LABEL && running.size > 0) activity = { label: WAITING_LABEL, at }
         // The turn report (0.3.6) rides on this same check; never from a
