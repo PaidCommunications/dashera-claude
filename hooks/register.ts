@@ -1,4 +1,4 @@
-import type { Register, Timer } from 'claude-code'
+import type { EngineInterface, Register, Timer } from 'claude-code'
 import type { LiveCopyLease } from '../types'
 import { PLUGIN_VERSION } from './version'
 
@@ -870,6 +870,19 @@ export const takesDeliveryResult = (t: { description: string }) => /deliveryResu
 export const WAIT_SECONDS = 50
 /** A held check that never answers is given up after this long. */
 export const WAIT_TIMEOUT_MS = 65_000
+/**
+ * A check still running after this long is stuck (0.3.21, Dashera task
+ * 02d32084, part 5): a session whose MCP server kept reconnecting lost its
+ * heartbeat for good, every later tick returning at once behind it. It is
+ * replaced, and nothing it does afterwards is applied.
+ */
+export const STUCK_CHECK_MS = WAIT_TIMEOUT_MS + 30_000
+/** Whether a check that started at `since` counts as stuck at `now`. */
+export const checkIsStuck = (since: number, now: number) => now - since >= STUCK_CHECK_MS
+/** How long the tool list may take before this tick uses the last one. */
+export const TOOL_LIST_TIMEOUT_MS = 10_000
+/** How long the burst's clock read may take before the check's start stands in. */
+export const CLOCK_READ_MS = 2_000
 /** Held checks start at least this far apart (at most 12 a minute). */
 export const PUSH_MIN_GAP_MS = 5_000
 /**
@@ -1019,6 +1032,12 @@ export const register: Register = on => {
   let lastMarker: string | null = null
   let lastWakeAt = Number.NEGATIVE_INFINITY
   let polling = false
+  // When the running check started, and which one it is (0.3.21): a stuck
+  // one is replaced, and what it answers later is dropped (pollGen moved on).
+  let pollingSince = 0
+  let pollGen = 0
+  // The last tool list read, for a tick whose read doesn't answer.
+  let lastTools: Awaited<ReturnType<EngineInterface['tool']['list']>> | null = null
   // A held check is open now (push, 0.3.11).
   let holding = false
   // This connection refused waitSeconds (0.3.14): plain checks from then on.
@@ -1728,6 +1747,19 @@ export const register: Register = on => {
         confirming = false
       }
     }
+    // A check that never settled (0.3.21): replaced after STUCK_CHECK_MS, so
+    // it can't silence the heartbeat until the process restarts. Run before
+    // the interval chooses between a check and a lease renewal, so a check
+    // stuck while "holding" is found too.
+    const replaceStuck = async () => {
+      if (!polling) return
+      const now = await within($.clock.now(), 2000)
+      if (now === undefined || !polling || !checkIsStuck(pollingSince, now)) return
+      $.ui.log('Live on Dashera: a check never finished; starting over')
+      pollGen += 1
+      polling = false
+      holding = false
+    }
     const tick = async () => {
       if (polling || !interval) return
       // Never check before this conversation's id is known (up to ~30 s):
@@ -1741,12 +1773,21 @@ export const register: Register = on => {
       // them again every 5 minutes.
       if (!sendWhere && Date.now() - whereDroppedAt > 5 * 60_000) sendWhere = true
       polling = true
+      // This check's turn. Once it is replaced as stuck, mine() is false and
+      // it applies nothing more: no state, no wake-up, no next check.
+      const gen = ++pollGen
+      const mine = () => gen === pollGen
+      pollingSince = tickAt
       pushed = false
       try {
         const at = await $.clock.now()
+        if (!mine()) return
+        pollingSince = at
         tickAt = at
         // One live copy (0.3.8): no check while another copy holds the lease.
-        if (!(await leaseTurn(at))) {
+        const leased = await leaseTurn(at)
+        if (!mine()) return
+        if (!leased) {
           say(broken ? BROKEN_STATUS : newerHolds ? NEWER_COPY_STATUS : OTHER_COPY_STATUS)
           stillPending = false
           due = null
@@ -1759,6 +1800,7 @@ export const register: Register = on => {
         // Continuity: the id now (a resume or a /clear changes it, and no
         // session.start says so). A changed one names the id it continues.
         const idNow = await within($.session.id(), 2000)
+        if (!mine()) return
         if (idNow && where.sessionId && idNow !== where.sessionId) {
           const from = connectedId ?? where.sessionId
           if (endedBy !== 'clear' && from !== idNow) {
@@ -1785,9 +1827,11 @@ export const register: Register = on => {
                 4000,
               )
             : undefined
+          if (!mine()) return
           const ids = head && head.exitCode === 0 ? transcriptSessionIds(head.stdout) : []
           if (ids.some(x => x !== where.sessionId)) {
             const store = conversationsOf(await within($.store.get(CONVERSATIONS_KEY), 2000))
+            if (!mine()) return
             const from = resumedFrom(store, ids, where.sessionId, Date.now())
             if (from) {
               previousId = from
@@ -1799,13 +1843,22 @@ export const register: Register = on => {
         if (at - titleReadAt >= TITLE_REFRESH_MS) {
           titleReadAt = at
           await readTitle()
+          if (!mine()) return
         }
-        const tools = await $.tool.list()
+        // The tool list can hang while an MCP server reconnects (0.3.21):
+        // this tick goes on with the last list, or skips without one. Which
+        // connectors are confirmed is still read fresh below.
+        const listed = await within($.tool.list(), TOOL_LIST_TIMEOUT_MS)
+        if (!mine()) return
+        if (listed) lastTools = listed
+        const tools = listed ?? lastTools
+        if (!tools) return
         // The Dashera connectors (0.3.9): a wake_status beside check_in or
         // advance_cursor under one prefix. From 0.3.17 only those the owner
         // confirmed are checked, written to or woken through.
         const offered = dasheraConnectors(tools.map(t => t.name))
         if ((await readTrust()) === 'absent') await migrateTrust(offered)
+        if (!mine()) return
         connectors = checkedConnectors(offered, trust)
         const found = wakeTools(tools, lastGood).filter(t => {
           const p = mcpPrefix(t.name)
@@ -1841,7 +1894,15 @@ export const register: Register = on => {
         // covers the tool (found by the HG agent, 2 Nov). With two Dashera
         // connectors only one may be allowed, so try each, the last one that
         // answered first.
-        const ask = async (name: string, extra: Record<string, string | boolean>): Promise<Reply> => {
+        // `wanted` says whether anyone still waits for this answer: false once
+        // its own time ran out (askWithin) or the check was replaced. A call
+        // that fails after that must not start the fallback: it would send
+        // this check's old arguments (review 4f28a561, point 1).
+        const ask = async (
+          name: string,
+          extra: Record<string, string | boolean>,
+          wanted: () => boolean,
+        ): Promise<Reply> => {
           const server = name.replace(/^mcp__/, '').replace(/__wake_status$/, '')
           try {
             const r = await $.mcp.call(server, 'wake_status', extra)
@@ -1850,6 +1911,7 @@ export const register: Register = on => {
               .join('\n')
             return { text: text || JSON.stringify(r.structuredContent ?? null), failed: r.isError }
           } catch (err) {
+            if (!wanted()) return { text: String(err), failed: true }
             selfCalls += 1
             try {
               const r = await $.tool.call({
@@ -1870,8 +1932,15 @@ export const register: Register = on => {
         // session showed as not live (HG, 2 Nov 2026). Give up after 12 s,
         // inside one tick; the next tick asks again.
         const TIMED_OUT: Reply = { text: 'timed out', failed: true }
-        const askWithin = async (name: string, extra: Record<string, string | boolean | number>) =>
-          (await within(ask(name, extra as Record<string, string | boolean>), 'waitSeconds' in extra ? WAIT_TIMEOUT_MS : 12_000)) ?? TIMED_OUT
+        const askWithin = async (name: string, extra: Record<string, string | boolean | number>) => {
+          let waiting = true
+          const reply = await within(
+            ask(name, extra as Record<string, string | boolean>, () => waiting && mine()),
+            'waitSeconds' in extra ? WAIT_TIMEOUT_MS : 12_000,
+          )
+          waiting = false
+          return reply ?? TIMED_OUT
+        }
         let answer: Answer | null = null
         let refused: Reply | undefined
         // The conversation's title goes with the details, when it changed.
@@ -1928,8 +1997,13 @@ export const register: Register = on => {
           }
           holding = wait
           let reply = await askWithin(t.name, prev ? { ...base, previousSessionId: prev } : base).finally(() => {
-            holding = false
+            if (mine()) holding = false
           })
+          // Replaced while it waited (review 6811cc2e, finding 1): an answer
+          // that lands now is the old check's, and the new one's marker,
+          // wake-up and flags are not its to change. The same after each
+          // retry below.
+          if (!mine()) return
           if (reply === TIMED_OUT) return
           // A connection that refuses waitSeconds (0.3.14): never send it
           // there again, and ask this time without it.
@@ -1939,10 +2013,12 @@ export const register: Register = on => {
             void _w
             void _k
             reply = await askWithin(t.name, prev ? { ...plain, previousSessionId: prev } : plain)
+            if (!mine()) return
             if (reply === TIMED_OUT) return
           }
           if (prev && (reply.failed || !parse(reply.text))) {
             reply = await askWithin(t.name, base)
+            if (!mine()) return
             if (reply === TIMED_OUT) return
           }
           let withDetails = sendWhere
@@ -1951,6 +2027,7 @@ export const register: Register = on => {
           if (sendWhere && (reply.failed || !parse(reply.text))) {
             const first = reply
             reply = await askWithin(t.name, {})
+            if (!mine()) return
             withDetails = false
             if (reply === TIMED_OUT) return
             if (!reply.failed && parse(reply.text) && dropWhereAfter(first, reply)) {
@@ -2074,20 +2151,30 @@ export const register: Register = on => {
           burstMarker = answer.marker
           for (const o of safeOrgIds(answer.organizationIds)) if (!burstOrgs.includes(o)) burstOrgs.push(o)
           if (!burst) {
-            burst = true
-            const now = await $.clock.now()
-            // Wait out the burst, never closer than MIN_GAP_MS to the last
-            // wake, and never longer than WAKE_MAX_WAIT_MS from this, its
-            // first item: later items join it and never restart the wait.
-            const wait = Math.min(
-              WAKE_MAX_WAIT_MS,
-              Math.max(WAKE_DEBOUNCE_MS, lastWakeAt + MIN_GAP_MS - now),
-            )
-            after(wait, () => void wakeForBurst())
+            // The flag is taken only once the time is read and this check is
+            // still the current one: a check replaced while its clock read
+            // hung used to leave the flag set with no wait scheduled, and
+            // the replacement's item was never delivered (review 4f28a561,
+            // point 2). A read that doesn't answer falls back to the
+            // check's own start.
+            const now = (await within($.clock.now(), CLOCK_READ_MS)) ?? at
+            if (!mine()) return
+            if (!burst) {
+              burst = true
+              // Wait out the burst, never closer than MIN_GAP_MS to the last
+              // wake, and never longer than WAKE_MAX_WAIT_MS from this, its
+              // first item: later items join it and never restart the wait.
+              const wait = Math.min(
+                WAKE_MAX_WAIT_MS,
+                Math.max(WAKE_DEBOUNCE_MS, lastWakeAt + MIN_GAP_MS - now),
+              )
+              after(wait, () => void wakeForBurst())
+            }
           }
         }
         // A wake-up held by a turn, or dropped, goes now if it can.
         if (due) await deliver()
+        if (!mine()) return
         // Not connected, and the agent tried to connect it (0.3.5): the
         // note, once per conversation, when the session is idle.
         const conv = where.sessionId
@@ -2103,6 +2190,7 @@ export const register: Register = on => {
               ),
               SUBMIT_ANSWER_MS,
             )
+            if (!mine()) return
             await recordDelivery(sent === undefined ? 'queued' : sent ? 'entered' : 'dropped', 'prompt')
             // No answer in time: it waits in the engine's queue.
             if (sent !== false) {
@@ -2114,9 +2202,11 @@ export const register: Register = on => {
       } catch {
         // The connector may be reconnecting; the next tick tries again.
       } finally {
-        polling = false
+        // A check replaced as stuck leaves the flag, and the next held
+        // check, to the one that replaced it.
+        if (mine()) polling = false
         // Push (0.3.11): Dashera held that check, so hold the next one now.
-        if (pushed && interval && !endedPause) {
+        if (mine() && pushed && interval && !endedPause) {
           const gap = PUSH_MIN_GAP_MS - ((await $.clock.now()) - tickAt)
           nextHeld?.cancel()
           nextHeld = after(Math.max(1_000, gap), () => {
@@ -2141,7 +2231,10 @@ export const register: Register = on => {
     // The checks: every POLL_MS, the first after 5 s. A turn ended: check a
     // second later, so a held wake-up goes at once (while a check is held,
     // the wake-up that waited for the turn goes then, without a check).
-    interval = $.clock.every(POLL_MS, () => void (holding || nextHeld ? renewWhileHolding() : tick()))
+    interval = $.clock.every(
+      POLL_MS,
+      () => void replaceStuck().then(() => (holding || nextHeld ? renewWhileHolding() : tick())),
+    )
     after(5_000, () => void tick())
     checkSoon = () => {
       if (interval) after(1_000, () => void (holding ? deliver() : tick()))
