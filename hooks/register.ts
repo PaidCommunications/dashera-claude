@@ -493,6 +493,19 @@ export const takesToolExpired = (t: { description: string }) => /toolExpiredSinc
 export const takesActivity = (t: { description: string }) => /activityAt/.test(t.description)
 
 /**
+ * The session's permission mode (0.3.19, Dashera task 07359de7): a room
+ * set to Fully automated checks that each seat won't stop for a permission
+ * prompt. Only Claude Code's own mode names go out, read from the hook
+ * input every prompt and session start carries; never anything else.
+ */
+export const PERMISSION_MODES = ['default', 'acceptEdits', 'plan', 'bypassPermissions', 'dontAsk', 'auto'] as const
+export const takesPermissionMode = (t: { description: string }) => /permissionMode/.test(t.description)
+export function permissionModeOf(e: unknown): string | null {
+  const m = (e as { permission_mode?: unknown } | null)?.permission_mode
+  return typeof m === 'string' && (PERMISSION_MODES as readonly string[]).includes(m) ? m : null
+}
+
+/**
  * The only labels the activity report (0.3.7) ever sends. Dashera accepts
  * exactly these and ignores anything else.
  */
@@ -1090,6 +1103,8 @@ export const register: Register = on => {
   let delivering = false
   let retryAt = Number.NEGATIVE_INFINITY
   let checkSoon: (() => void) | null = null
+  // The session's permission mode (0.3.19), from the latest prompt or start.
+  let permissionMode: string | null = null
   // Turn report (0.3.6): the turnStartedAt Dashera last got; the marker of a
   // wake-up whose prompt entered, until a check carries it; and one whose
   // submit didn't answer in time, which enters with the next turn.
@@ -1134,6 +1149,7 @@ export const register: Register = on => {
   on('classic.UserPromptSubmit', async ($, e, next) => {
     // A prompt here (the connect prompt, say) may connect it again: check.
     endedPause = false
+    permissionMode = permissionModeOf(e) ?? permissionMode
     return followDashera(await next(e))
   }).catch(
     ($, e, next) => next(e),
@@ -1174,6 +1190,7 @@ export const register: Register = on => {
     // A resumed conversation (continuity): it may go on under a new id.
     // Only a resume: a compact keeps the id, a fork is a new conversation.
     const c = e as { source?: string; transcript_path?: string }
+    permissionMode = permissionModeOf(e) ?? permissionMode
     if (c.source === 'resume') {
       resumed = true
       if (typeof c.transcript_path === 'string' && c.transcript_path) resumedTranscript = c.transcript_path
@@ -1870,6 +1887,7 @@ export const register: Register = on => {
             ...(act ? { activity: act.label, activityAt: new Date(act.at).toISOString() } : {}),
             ...(tool !== null ? { toolInFlightSince: new Date(tool).toISOString() } : {}),
             ...(expired !== null ? { toolExpiredSince: new Date(expired).toISOString() } : {}),
+            ...(sendWhere && !standingDown && permissionMode && takesPermissionMode(t) ? { permissionMode } : {}),
             ...(delivered ? { deliveredMarker: delivered } : {}),
             ...(result ? { deliveryResult: result } : {}),
             ...(isBroken ? { deliveryBroken: true } : {}),
