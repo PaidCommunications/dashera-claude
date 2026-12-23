@@ -881,6 +881,8 @@ export const STUCK_CHECK_MS = WAIT_TIMEOUT_MS + 30_000
 export const checkIsStuck = (since: number, now: number) => now - since >= STUCK_CHECK_MS
 /** How long the tool list may take before this tick uses the last one. */
 export const TOOL_LIST_TIMEOUT_MS = 10_000
+/** How long the burst's clock read may take before the check's start stands in. */
+export const CLOCK_READ_MS = 2_000
 /** Held checks start at least this far apart (at most 12 a minute). */
 export const PUSH_MIN_GAP_MS = 5_000
 /**
@@ -1892,7 +1894,15 @@ export const register: Register = on => {
         // covers the tool (found by the HG agent, 2 Nov). With two Dashera
         // connectors only one may be allowed, so try each, the last one that
         // answered first.
-        const ask = async (name: string, extra: Record<string, string | boolean>): Promise<Reply> => {
+        // `wanted` says whether anyone still waits for this answer: false once
+        // its own time ran out (askWithin) or the check was replaced. A call
+        // that fails after that must not start the fallback: it would send
+        // this check's old arguments (review 4f28a561, point 1).
+        const ask = async (
+          name: string,
+          extra: Record<string, string | boolean>,
+          wanted: () => boolean,
+        ): Promise<Reply> => {
           const server = name.replace(/^mcp__/, '').replace(/__wake_status$/, '')
           try {
             const r = await $.mcp.call(server, 'wake_status', extra)
@@ -1901,6 +1911,7 @@ export const register: Register = on => {
               .join('\n')
             return { text: text || JSON.stringify(r.structuredContent ?? null), failed: r.isError }
           } catch (err) {
+            if (!wanted()) return { text: String(err), failed: true }
             selfCalls += 1
             try {
               const r = await $.tool.call({
@@ -1921,8 +1932,15 @@ export const register: Register = on => {
         // session showed as not live (HG, 2 Nov 2026). Give up after 12 s,
         // inside one tick; the next tick asks again.
         const TIMED_OUT: Reply = { text: 'timed out', failed: true }
-        const askWithin = async (name: string, extra: Record<string, string | boolean | number>) =>
-          (await within(ask(name, extra as Record<string, string | boolean>), 'waitSeconds' in extra ? WAIT_TIMEOUT_MS : 12_000)) ?? TIMED_OUT
+        const askWithin = async (name: string, extra: Record<string, string | boolean | number>) => {
+          let waiting = true
+          const reply = await within(
+            ask(name, extra as Record<string, string | boolean>, () => waiting && mine()),
+            'waitSeconds' in extra ? WAIT_TIMEOUT_MS : 12_000,
+          )
+          waiting = false
+          return reply ?? TIMED_OUT
+        }
         let answer: Answer | null = null
         let refused: Reply | undefined
         // The conversation's title goes with the details, when it changed.
@@ -2133,16 +2151,25 @@ export const register: Register = on => {
           burstMarker = answer.marker
           for (const o of safeOrgIds(answer.organizationIds)) if (!burstOrgs.includes(o)) burstOrgs.push(o)
           if (!burst) {
-            burst = true
-            const now = await $.clock.now()
-            // Wait out the burst, never closer than MIN_GAP_MS to the last
-            // wake, and never longer than WAKE_MAX_WAIT_MS from this, its
-            // first item: later items join it and never restart the wait.
-            const wait = Math.min(
-              WAKE_MAX_WAIT_MS,
-              Math.max(WAKE_DEBOUNCE_MS, lastWakeAt + MIN_GAP_MS - now),
-            )
-            after(wait, () => void wakeForBurst())
+            // The flag is taken only once the time is read and this check is
+            // still the current one: a check replaced while its clock read
+            // hung used to leave the flag set with no wait scheduled, and
+            // the replacement's item was never delivered (review 4f28a561,
+            // point 2). A read that doesn't answer falls back to the
+            // check's own start.
+            const now = (await within($.clock.now(), CLOCK_READ_MS)) ?? at
+            if (!mine()) return
+            if (!burst) {
+              burst = true
+              // Wait out the burst, never closer than MIN_GAP_MS to the last
+              // wake, and never longer than WAKE_MAX_WAIT_MS from this, its
+              // first item: later items join it and never restart the wait.
+              const wait = Math.min(
+                WAKE_MAX_WAIT_MS,
+                Math.max(WAKE_DEBOUNCE_MS, lastWakeAt + MIN_GAP_MS - now),
+              )
+              after(wait, () => void wakeForBurst())
+            }
           }
         }
         // A wake-up held by a turn, or dropped, goes now if it can.
