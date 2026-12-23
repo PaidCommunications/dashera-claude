@@ -103,6 +103,66 @@ test('a fork heard at SessionStart carries nothing over, even with its transcrip
   for (const c of checks) expect(c['previousSessionId']).toBeUndefined()
 })
 
+// A session-scoped state (both keys), as the engine keeps it across reloads.
+function stateOf(on: On, initial: Record<string, unknown> = {}) {
+  const cells: Record<string, { value: unknown; version: number }> = {}
+  for (const [k, v] of Object.entries(initial)) cells[k] = { value: v, version: 1 }
+  on('state.get', (_, e) => {
+    const c = cells[(e as { key: string }).key]
+    return { value: { value: c?.value, version: c?.version ?? 0 } }
+  })
+  on('state.set', (_, e) => {
+    const w = e as unknown as { key: string; value: unknown; ifVersion?: number }
+    const c = (cells[w.key] ??= { value: undefined, version: 0 })
+    if (w.ifVersion !== undefined && w.ifVersion !== c.version) return { value: { isSet: false as const, version: c.version } }
+    c.value = JSON.parse(JSON.stringify(w.value))
+    c.version += 1
+    return { value: { isSet: true as const, version: c.version } }
+  })
+  return cells
+}
+
+test('a fork heard at SessionStart is kept in the session\'s state (Gipity 6811cc2e point 4)', async ($, on) => {
+  storeOf(on, {})
+  const cells = stateOf(on)
+  on('classic.SessionStart', () => ({}))
+  await $.classic.SessionStart({ source: 'fork', session_id: 'conv-fork' } as never)
+  expect(cells['newConversation']?.value).toMatchObject({ sessionId: 'conv-fork' })
+})
+
+test('after a reload, a fork carries nothing over though no SessionStart is heard again (Gipity 6811cc2e point 4)', async ($, on) => {
+  const clock = mock.clock(on)
+  // The parent's copied history, and the parent checked in a minute ago.
+  storeOf(on, { [CONVERSATIONS_KEY]: { 'conv-old': { at: Date.now() - 60_000 } } })
+  // What the copy before the reload wrote when it heard the fork.
+  stateOf(on, { newConversation: { sessionId: 'conv-fork', at: Date.now() - 120_000 } })
+  mock.env(on, { HOME: '/Users/j' })
+  on('fs.exists', () => ({ value: true }))
+  on('session.id', () => ({ value: 'conv-fork' }))
+  headOf(on, transcript('conv-old', 'conv-old', 'conv-fork'))
+  const checks: Check[] = []
+  connector(on, checks, () => '/Users/j/crm')
+  await $.session.start({ cwd: '/Users/j/crm', surface: 'desktop', isInteractive: true })
+  await clock.advance(6_000 + POLL_MS)
+  expect(checks.length).toBeGreaterThanOrEqual(1)
+  for (const c of checks) expect(c['previousSessionId']).toBeUndefined()
+})
+
+test('a fork mark for another conversation doesn\'t stop a resume carrying its session over', async ($, on) => {
+  const clock = mock.clock(on)
+  storeOf(on, { [CONVERSATIONS_KEY]: { 'conv-old': { at: Date.now() - 2 * 24 * 3600_000 } } })
+  stateOf(on, { newConversation: { sessionId: 'someone-else', at: Date.now() - 120_000 } })
+  mock.env(on, { HOME: '/Users/j' })
+  on('fs.exists', () => ({ value: true }))
+  on('session.id', () => ({ value: 'conv-restarted' }))
+  headOf(on, transcript('conv-old', 'conv-restarted'))
+  const checks: Check[] = []
+  connector(on, checks, () => '/Users/j/crm')
+  await $.session.start({ cwd: '/Users/j/crm', surface: 'desktop', isInteractive: true })
+  await clock.advance(6_000)
+  expect(checks[0]?.['previousSessionId']).toBe('conv-old')
+})
+
 test('only a record\'s own top-level sessionId counts, never one nested in a tool\'s input (Gipity 6811cc2e point 3)', () => {
   const own = JSON.stringify({ type: 'user', sessionId: 'new-id', message: { content: 'x' } })
   // The current conversation calling a tool with someone else's id.

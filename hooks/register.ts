@@ -906,6 +906,8 @@ export const STAND_DOWN_STATUS =
 // ---- One live copy per conversation (0.3.8) ----
 /** The lease: which copy checks for this session. Session-scoped, never across conversations. */
 const LEASE = { plugin: 'dashera', key: 'liveCopy' } as const
+/** A fork or /clear heard at SessionStart, kept across reloads (6811cc2e point 4). */
+const NEW_CONVERSATION = { plugin: 'dashera', key: 'newConversation' } as const
 /** Another copy's lease renewed less than this long ago: this copy doesn't check. */
 export const LEASE_FRESH_MS = POLL_MS
 /** A lease not renewed for more than this long is taken over. */
@@ -1299,8 +1301,15 @@ export const register: Register = on => {
       if (typeof c.transcript_path === 'string' && c.transcript_path) resumedTranscript = c.transcript_path
     } else if (c.source && c.source !== 'startup') {
       // A fork or a /clear is a new conversation, whatever its transcript
-      // holds (0.3.18 reads it by default): nothing carried over.
+      // holds (0.3.18 reads it by default): nothing carried over. Kept in
+      // the session's state, so a reload that hears no SessionStart knows.
       resumed = false
+      const sid = (e as { session_id?: unknown }).session_id
+      const mark = { sessionId: typeof sid === 'string' && sid ? sid : null, at: Date.now() }
+      await Promise.race([
+        $.state.set(NEW_CONVERSATION, mark).catch(() => undefined),
+        new Promise(r => $.clock.after(2000, () => r(undefined))),
+      ])
     }
     return followDashera(await next(e))
   }).catch(($, e, next) => next(e))
@@ -1882,20 +1891,25 @@ export const register: Register = on => {
         // connected under, read from its own transcript. Never the folder's.
         if (resumed && !previousId && where.sessionId) {
           resumed = false
-          const path = resumedTranscript ?? (await findTranscript())
-          const head = path
-            ? await within(
-                $.process.run(['head', '-c', String(RESUME_HEAD_BYTES), path], { timeoutMs: 3000 }),
-                4000,
-              )
-            : undefined
-          const ids = head && head.exitCode === 0 ? transcriptSessionIds(head.stdout) : []
-          if (ids.some(x => x !== where.sessionId)) {
-            const store = conversationsOf(await within($.store.get(CONVERSATIONS_KEY), 2000))
-            const from = resumedFrom(store, ids, where.sessionId, Date.now())
-            if (from) {
-              previousId = from
-              previousSince = at
+          // A fork or /clear this session heard before a reload: its own.
+          const mark = (await within($.state.get(NEW_CONVERSATION), 2000))?.value
+          const forked = mark && (mark.sessionId === null || mark.sessionId === where.sessionId)
+          if (!forked) {
+            const path = resumedTranscript ?? (await findTranscript())
+            const head = path
+              ? await within(
+                  $.process.run(['head', '-c', String(RESUME_HEAD_BYTES), path], { timeoutMs: 3000 }),
+                  4000,
+                )
+              : undefined
+            const ids = head && head.exitCode === 0 ? transcriptSessionIds(head.stdout) : []
+            if (ids.some(x => x !== where.sessionId)) {
+              const store = conversationsOf(await within($.store.get(CONVERSATIONS_KEY), 2000))
+              const from = resumedFrom(store, ids, where.sessionId, Date.now())
+              if (from) {
+                previousId = from
+                previousSince = at
+              }
             }
           }
         }
