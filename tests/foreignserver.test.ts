@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import { POLL_MS, notConnectedNote, onConfirmed, wakePrompt } from '../hooks/register'
 import { trustDashera } from './trust'
 
-// 0.3.18 (task 21d03db6, 18 Dec 2026): another connector may offer tools
+// 0.3.20 (task 21d03db6, 18 Dec 2026): another connector may offer tools
 // with Dashera's names (a future "Live on CDS" server: wake_status,
 // check_in, advance_cursor, name_my_session, live_session). The plugin
 // never checks it, allows it, fills its `session`, takes its calls as the

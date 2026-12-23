@@ -148,7 +148,7 @@ test('past a stale turn, a submit that answers at once still waits for its own t
   expect(r.calls.filter(c => c.deliveredMarker === 'w5')).toHaveLength(1)
 })
 
-test('a queued wake-up counts as delivered only when its own prompt starts the turn (0.3.18)', async ($, on) => {
+test('a queued wake-up counts as delivered only when its own prompt starts the turn (0.3.20)', async ($, on) => {
   let queue = true
   const r = await live($, on, { queue: () => queue })
   await $.turn.start({ text: 'long build', turnId: 'long-3' })
@@ -170,7 +170,7 @@ test('a queued wake-up counts as delivered only when its own prompt starts the t
   expect(r.calls.filter(c => c.deliveredMarker === 'w6')).toHaveLength(1)
 })
 
-test('another turn that starts while the wake-up\'s submit is still answering doesn\'t deliver it (0.3.18)', async ($, on) => {
+test('another turn that starts while the wake-up\'s submit is still answering doesn\'t deliver it (0.3.20)', async ($, on) => {
   const r = await live($, on, { queue: () => true })
   r.state.answer = { pending: true, marker: 'w7' }
   // Idle: the wake-up's submit goes and gets no answer in time.
@@ -192,7 +192,7 @@ test('another turn that starts while the wake-up\'s submit is still answering do
   expect(r.calls.filter(c => c.deliveredMarker === 'w7')).toHaveLength(1)
 })
 
-test('the wake-up\'s own turn starting while its submit is answering delivers it (0.3.18)', async ($, on) => {
+test('the wake-up\'s own turn starting while its submit is answering delivers it (0.3.20)', async ($, on) => {
   const r = await live($, on, { queue: () => true })
   r.state.answer = { pending: true, marker: 'w8' }
   for (let i = 0; i < 120 && r.prompts.length === 0; i++) await r.clock.advance(1_000)

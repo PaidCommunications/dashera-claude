@@ -89,6 +89,24 @@ import { PLUGIN_VERSION } from './version'
 // sent: never the tool's name, inputs, file names, commands, URLs or
 // content. It clears when the turn ends, goes only to a Dashera whose
 // wake_status takes it, and a copy that stands down sends none.
+//
+// Tool in flight (0.3.18, task 90e05f43, 23 Dec 2026): a turn running one
+// long silent command (a 38-minute test run) made no tool call for 5
+// minutes and was taken for stuck, so a wake-up went into a working
+// session and Dashera woke it. The main loop's call that has started and
+// not answered keeps its turn running, for TOOL_IN_FLIGHT_MAX_MS (2 hours)
+// at most, so a crashed tool holds nothing after. The same checks carry
+// when the oldest such call started as `toolInFlightSince`, beside
+// turnStartedAt: a time only, never the tool, its inputs or its output.
+// Only to a Dashera whose wake_status takes it; a copy that stands down
+// sends none. No request of its own.
+//
+// Review 84262015 (23 Dec 2026): the oldest call that hasn't passed the
+// 2 hours is the one that counts, so a hung call from early in the turn
+// doesn't end a turn whose newer call still runs. A call past the 2 hours
+// that still hasn't answered is said on its own, as `toolExpiredSince`, on
+// every check until it answers, with or without a turn's start beside it:
+// Dashera then knows why the turn stopped counting, and says so.
 
 // One live copy per conversation (0.3.8, 16 Nov 2026): a conversation on
 // the Mac Studio got no wake-up from 12 Nov on. Dashera saw two copies
@@ -215,11 +233,53 @@ export const TURN_IDLE_MS = 5 * 60_000
 export const STUCK_NOTE = 'a turn looked stuck; delivering'
 
 /**
+ * A main-loop tool call still running (0.3.18, task 90e05f43): a long
+ * silent command (a 38-minute test run) keeps its turn running for this
+ * long at most. A tool that crashed and never answered holds nothing after.
+ */
+export const TOOL_IN_FLIGHT_MAX_MS = 2 * 60 * 60_000
+
+/** Whether a tool call started at `toolSince` still counts as running. */
+export function toolIsLive(toolSince: number | null, now: number): boolean {
+  return toolSince !== null && now - toolSince < TOOL_IN_FLIGHT_MAX_MS
+}
+
+/**
+ * The calls that started and haven't answered, read at `now` (review
+ * 84262015). `live`: when the oldest one of this turn still under
+ * TOOL_IN_FLIGHT_MAX_MS started; it alone keeps the turn running.
+ * `expired`: when the oldest one past it started, whatever turn it began
+ * in; it keeps nothing running and is only said.
+ */
+export function toolsInFlightAt(
+  starts: Iterable<number>,
+  turnSince: number,
+  now: number,
+): { live: number | null; expired: number | null } {
+  let live: number | null = null
+  let expired: number | null = null
+  for (const at of starts) {
+    if (now - at >= TOOL_IN_FLIGHT_MAX_MS) {
+      if (expired === null || at < expired) expired = at
+    } else if (at >= turnSince && (live === null || at < live)) live = at
+  }
+  return { live, expired }
+}
+
+/**
  * Whether a main-loop turn still counts as running (0.3.8): one is open,
  * it showed a sign of life under TURN_IDLE_MS ago, and it started under
- * STUCK_TURN_MS ago.
+ * STUCK_TURN_MS ago. From 0.3.18 an open turn with a tool call still
+ * running (under TOOL_IN_FLIGHT_MAX_MS) is running whatever its age.
  */
-export function turnIsLive(open: boolean, since: number, lastSign: number, now: number): boolean {
+export function turnIsLive(
+  open: boolean,
+  since: number,
+  lastSign: number,
+  now: number,
+  toolSince: number | null = null,
+): boolean {
+  if (open && toolIsLive(toolSince, now)) return true
   return open && now - lastSign < TURN_IDLE_MS && now - since < STUCK_TURN_MS
 }
 /** A wake-up the engine dropped is asked again no sooner than this. */
@@ -417,13 +477,33 @@ export function turnStartedAtToSend(
   since: number,
   now: number,
   lastSent: string | null,
+  toolSince: number | null = null,
 ): string | null {
-  if (busy && now - since < STUCK_TURN_MS) return new Date(since).toISOString()
+  if (busy && (now - since < STUCK_TURN_MS || toolIsLive(toolSince, now))) return new Date(since).toISOString()
   return lastSent !== null && lastSent !== 'none' ? 'none' : null
 }
 
+/** Whether this Dashera takes the tool-in-flight report (0.3.18; its tool list says so). */
+export const takesToolInFlight = (t: { description: string }) => /toolInFlightSince/.test(t.description)
+
+/** Whether this Dashera takes the report of a call past the 2 hours (0.3.18; its tool list says so). */
+export const takesToolExpired = (t: { description: string }) => /toolExpiredSince/.test(t.description)
+
 /** Whether this Dashera takes the activity label (0.3.7; its tool list says so). */
 export const takesActivity = (t: { description: string }) => /activityAt/.test(t.description)
+
+/**
+ * The session's permission mode (0.3.19, Dashera task 07359de7): a room
+ * set to Fully automated checks that each seat won't stop for a permission
+ * prompt. Only Claude Code's own mode names go out, read from the hook
+ * input every prompt and session start carries; never anything else.
+ */
+export const PERMISSION_MODES = ['default', 'acceptEdits', 'plan', 'bypassPermissions', 'dontAsk', 'auto'] as const
+export const takesPermissionMode = (t: { description: string }) => /permissionMode/.test(t.description)
+export function permissionModeOf(e: unknown): string | null {
+  const m = (e as { permission_mode?: unknown } | null)?.permission_mode
+  return typeof m === 'string' && (PERMISSION_MODES as readonly string[]).includes(m) ? m : null
+}
 
 /**
  * The only labels the activity report (0.3.7) ever sends. Dashera accepts
@@ -481,7 +561,7 @@ export const takesSession = (name: string) =>
 
 /**
  * Whether a tool belongs to a connector the owner confirmed as Dashera
- * (0.3.18). Another server may offer tools with the same names (a
+ * (0.3.20). Another server may offer tools with the same names (a
  * `wake_status`, a `check_in`): the plugin never fills, allows or reacts to
  * those, whether or not a real Dashera is also connected.
  */
@@ -1034,16 +1114,18 @@ export const register: Register = on => {
   let delivering = false
   let retryAt = Number.NEGATIVE_INFINITY
   let checkSoon: (() => void) | null = null
+  // The session's permission mode (0.3.19), from the latest prompt or start.
+  let permissionMode: string | null = null
   // Turn report (0.3.6): the turnStartedAt Dashera last got; the marker of a
   // wake-up whose prompt entered, until a check carries it; and one whose
   // submit didn't answer in time, which enters with the next turn.
   let turnSent: string | null = null
   let deliveredPending: string | null = null
   let queuedMarker: string | null = null
-  // The text of that queued wake-up, to know its turn when it starts (0.3.18).
+  // The text of that queued wake-up, to know its turn when it starts (0.3.20).
   let queuedText: string | null = null
   // A wake-up's submit that hasn't answered yet, and whether a turn with its
-  // own text started meanwhile (0.3.18): another turn starting during the
+  // own text started meanwhile (0.3.20): another turn starting during the
   // wait is not the wake-up's.
   let submitting: { text: string; started: boolean } | null = null
   // Activity (0.3.7): the label of the main loop's latest tool call in the
@@ -1051,11 +1133,21 @@ export const register: Register = on => {
   // the prefixes of the Dashera connectors this copy checks through.
   let activity: { label: ActivityLabel; at: number } | null = null
   const dasheraPrefixes = new Set<string>()
+  // Tool calls in flight (0.3.18): the main loop's calls that started and
+  // haven't answered yet, by a number of our own, with when each started.
+  // Times only: never the tool, its inputs or its output.
+  const toolsInFlight = new Map<number, number>()
+  let toolSeq = 0
+  // Read at a time: the oldest one still under the 2 hours keeps the turn
+  // running; one past it is only said (review 84262015).
+  const toolsAt = (now: number) => toolsInFlightAt(toolsInFlight.values(), runningSince, now)
   // The main loop's last sign of life (0.3.8): its turn's start or its
   // latest tool call, whichever is later.
   const lastSign = () => Math.max(runningSince, activity?.at ?? Number.NEGATIVE_INFINITY)
-  const turnLive = (now: number) => turnIsLive(running.size > 0, runningSince, lastSign(), now)
-  // A turn that never ran or never reported its end: forgotten.
+  const turnLive = (now: number) => turnIsLive(running.size > 0, runningSince, lastSign(), now, toolsAt(now).live)
+  // A turn that never ran or never reported its end: forgotten. Its calls
+  // that haven't answered stay noted (review 84262015): each leaves when it
+  // answers, and until then one past the 2 hours is still said.
   const clearStaleTurn = () => {
     running.clear()
     activity = null
@@ -1074,6 +1166,7 @@ export const register: Register = on => {
   on('classic.UserPromptSubmit', async ($, e, next) => {
     // A prompt here (the connect prompt, say) may connect it again: check.
     endedPause = false
+    permissionMode = permissionModeOf(e) ?? permissionMode
     return followDashera(await next(e))
   }).catch(
     ($, e, next) => next(e),
@@ -1086,13 +1179,13 @@ export const register: Register = on => {
       const now = await $.clock.now()
       // A new turn after an idle gap (0.3.8): the turns still open from
       // before it never reported their end, so they are over.
-      if (running.size > 0 && !running.has(e.turnId) && now - lastSign() >= TURN_IDLE_MS) clearStaleTurn()
+      if (running.size > 0 && !running.has(e.turnId) && !turnLive(now)) clearStaleTurn()
       if (running.size === 0) {
         runningSince = now
         activity = null
         // A wake-up that waited in the engine's queue enters with this turn,
         // and only when this turn's prompt is that wake-up's own text
-        // (0.3.18): another plugin's prompt, or the person's, can start the
+        // (0.3.20): another plugin's prompt, or the person's, can start the
         // first turn after it.
         if (queuedMarker && queuedText !== null && e.text.trim() === queuedText.trim()) {
           deliveredPending = queuedMarker
@@ -1106,8 +1199,10 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e))
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined && running.delete(e.turnId) && running.size === 0) {
-      // The turn ended: its activity goes with it (0.3.7).
+      // The turn ended: its activity goes with it (0.3.7), and so do its
+      // tool calls (0.3.18).
       activity = null
+      toolsInFlight.clear()
       // Idle again: check now rather than at the next tick.
       checkSoon?.()
     }
@@ -1117,6 +1212,7 @@ export const register: Register = on => {
     // A resumed conversation (continuity): it may go on under a new id.
     // Only a resume: a compact keeps the id, a fork is a new conversation.
     const c = e as { source?: string; transcript_path?: string }
+    permissionMode = permissionModeOf(e) ?? permissionMode
     if (c.source === 'resume') {
       resumed = true
       if (typeof c.transcript_path === 'string' && c.transcript_path) resumedTranscript = c.transcript_path
@@ -1171,42 +1267,61 @@ export const register: Register = on => {
   // writes that only move forward or set a name), so when an old tool list
   // refuses the argument the call goes on as the agent wrote it.
   on('tool.call', async ($, e, next) => {
-    const args = e as unknown as Record<string, unknown>
-    // The model connecting this conversation itself (0.3.5); never this
-    // plugin's own checks.
-    const origin = (next as unknown as { origin?: { plugin?: string } }).origin
-    if (isConnectTool(e.tool) && onConfirmed(e.tool, connectors) && selfCalls === 0 && origin?.plugin !== $.plugin.name) {
-      engaged = true
-    }
-    // Activity (0.3.7): the kind of the main loop's latest call in a running
-    // turn, as a fixed label; the call's arguments are never read here.
-    if (e.agentId === undefined && running.size > 0 && origin?.plugin !== $.plugin.name) {
-      try {
-        activity = { label: activityLabel(e.tool, dasheraPrefixes), at: await $.clock.now() }
-      } catch {
-        // No label this time; the call goes on as usual.
+    const handle = async () => {
+      const args = e as unknown as Record<string, unknown>
+      // The model connecting this conversation itself (0.3.5); never this
+      // plugin's own checks.
+      const origin = (next as unknown as { origin?: { plugin?: string } }).origin
+      if (isConnectTool(e.tool) && onConfirmed(e.tool, connectors) && selfCalls === 0 && origin?.plugin !== $.plugin.name) {
+        engaged = true
       }
+      // Activity (0.3.7): the kind of the main loop's latest call in a running
+      // turn, as a fixed label; the call's arguments are never read here.
+      if (e.agentId === undefined && running.size > 0 && origin?.plugin !== $.plugin.name) {
+        try {
+          activity = { label: activityLabel(e.tool, dasheraPrefixes), at: await $.clock.now() }
+        } catch {
+          // No label this time; the call goes on as usual.
+        }
+      }
+      // Dashera writes (0.3.9): this conversation's own code when the call
+      // leaves session out. Resent as written only when the field itself was
+      // refused before the call ran, so a write never runs twice.
+      const live: LiveSession = { code: sessionCode, prefix: codePrefix, connected: codeConnected, connectors }
+      if (fillsWriteSession(e.tool, args, live)) {
+        const r = await next({ ...e, session: live.code } as typeof e)
+        if (refusedSessionArg(r as { deny?: string; isError?: boolean; text?: string })) return noteWarning(await next(e))
+        return noteWarning(r)
+      }
+      if (!sessionCode || !takesSession(e.tool) || !onConfirmed(e.tool, connectors) || typeof args.session === 'string') {
+        const prefix = splitMcpName(e.tool)?.prefix
+        return prefix && connectors.has(prefix) ? noteWarning(await next(e)) : next(e)
+      }
+      try {
+        const r = await next({ ...e, session: sessionCode } as typeof e)
+        if (!('deny' in r && r.deny !== undefined) && !refusedSession(r)) return r
+      } catch {
+        // Refused before it ran: send it as written below.
+      }
+      return next(e)
     }
-    // Dashera writes (0.3.9): this conversation's own code when the call
-    // leaves session out. Resent as written only when the field itself was
-    // refused before the call ran, so a write never runs twice.
-    const live: LiveSession = { code: sessionCode, prefix: codePrefix, connected: codeConnected, connectors }
-    if (fillsWriteSession(e.tool, args, live)) {
-      const r = await next({ ...e, session: live.code } as typeof e)
-      if (refusedSessionArg(r as { deny?: string; isError?: boolean; text?: string })) return noteWarning(await next(e))
-      return noteWarning(r)
-    }
-    if (!sessionCode || !takesSession(e.tool) || !onConfirmed(e.tool, connectors) || typeof args.session === 'string') {
-      const prefix = splitMcpName(e.tool)?.prefix
-      return prefix && connectors.has(prefix) ? noteWarning(await next(e)) : next(e)
-    }
+    // Tool in flight (0.3.18): the main loop's own call in a running turn,
+    // from now until it answers. Never this plugin's own checks.
+    const from = (next as unknown as { origin?: { plugin?: string } }).origin
+    if (e.agentId !== undefined || running.size === 0 || from?.plugin === $.plugin.name) return handle()
+    let at: number
     try {
-      const r = await next({ ...e, session: sessionCode } as typeof e)
-      if (!('deny' in r && r.deny !== undefined) && !refusedSession(r)) return r
+      at = await $.clock.now()
     } catch {
-      // Refused before it ran: send it as written below.
+      return handle()
     }
-    return next(e)
+    const id = ++toolSeq
+    toolsInFlight.set(id, at)
+    try {
+      return await handle()
+    } finally {
+      toolsInFlight.delete(id)
+    }
   }).catch(($, e, next) => next(e))
 
   // /dashera-connectors (0.3.17): shows which connectors are confirmed and
@@ -1764,14 +1879,21 @@ export const register: Register = on => {
         const extra = sendWhere ? { ...where, ...(sending ? { title: sending } : {}) } : {}
         // The turn report (0.3.6) rides on this same check; never from a
         // copy that stands down.
+        const inFlightNow = toolsAt(at)
         const turnValue = standingDown
           ? null
-          : turnStartedAtToSend(turnLive(at), runningSince, at, turnSent)
+          : turnStartedAtToSend(turnLive(at), runningSince, at, turnSent, inFlightNow.live)
         const deliveredValue = standingDown ? null : deliveredPending
         const resultValue = standingDown ? null : deliveryPending
         // Activity (0.3.7): only beside a running turn's start, never "none".
         const activityValue =
           turnValue && turnValue !== 'none' && activity && activity.at >= runningSince ? activity : null
+        // Tool in flight (0.3.18): when the oldest call still running in this
+        // turn started, only beside a running turn's start. A time, nothing else.
+        const inFlight = turnValue && turnValue !== 'none' ? inFlightNow.live : null
+        // A call past the 2 hours that hasn't answered (review 84262015): said
+        // on every check until it answers, beside a turn's start or without.
+        const expiredTool = standingDown ? null : inFlightNow.expired
         let reported: { turn: string | null; delivered: string | null; result: DeliveryResult | null } | null = null
         for (const t of found) {
           // Continuity: only to a Dashera whose tool takes it (an older tool
@@ -1782,6 +1904,8 @@ export const register: Register = on => {
           const turn = sendWhere && turnValue && takesTurnStarted(t) ? turnValue : null
           const delivered = sendWhere && deliveredValue && takesDelivered(t) ? deliveredValue : null
           const act = turn && activityValue && takesActivity(t) ? activityValue : null
+          const tool = turn && inFlight !== null && takesToolInFlight(t) ? inFlight : null
+          const expired = sendWhere && expiredTool !== null && takesToolExpired(t) ? expiredTool : null
           const result = sendWhere && resultValue && takesDeliveryResult(t) ? resultValue : null
           const isBroken = sendWhere && broken && takesDeliveryBroken(t)
           // Push (0.3.11; every check from 0.3.12, turns too): once Dashera
@@ -1793,6 +1917,9 @@ export const register: Register = on => {
             ...withInstance,
             ...(turn ? { turnStartedAt: turn } : {}),
             ...(act ? { activity: act.label, activityAt: new Date(act.at).toISOString() } : {}),
+            ...(tool !== null ? { toolInFlightSince: new Date(tool).toISOString() } : {}),
+            ...(expired !== null ? { toolExpiredSince: new Date(expired).toISOString() } : {}),
+            ...(sendWhere && !standingDown && permissionMode && takesPermissionMode(t) ? { permissionMode } : {}),
             ...(delivered ? { deliveredMarker: delivered } : {}),
             ...(result ? { deliveryResult: result } : {}),
             ...(isBroken ? { deliveryBroken: true } : {}),
