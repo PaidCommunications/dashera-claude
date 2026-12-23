@@ -651,6 +651,13 @@ export function isSpareFolder(folder: string | null | undefined): boolean {
  */
 export const SCAN_SLOW_MAX = 15
 /**
+ * A check after a start waits for the look for its own transcript at most
+ * this many times (Gipity b0b68d61): with folders that never answer, the
+ * heartbeat starts two minutes late and without the earlier session, as it
+ * did before, and never later than that.
+ */
+export const RESUME_LOOKS_MAX = 4
+/**
  * The folders to look in, going on after the one last looked in and round
  * to it again: `names` sorted, `after` the last one done (null: from the
  * start; one no longer there: from where it would stand).
@@ -1234,6 +1241,8 @@ export const register: Register = on => {
   // (Dashera task 02d32084). Only this conversation's own transcript counts.
   let resumed = true
   let resumedTranscript: string | null = null
+  // Checks held back so far while that transcript was still being looked for.
+  let resumeLooks = 0
   // This copy of the plugin (0.3.1): Dashera wakes only the newest copy.
   // Its kind goes in front once its folder is known (0.3.15).
   let instance = newInstanceId()
@@ -1661,6 +1670,9 @@ export const register: Register = on => {
     // Rename sync: the transcript file, found once (it appears with the
     // first message), and its tail read at most every TITLE_REFRESH_MS.
     let transcript: string | null = null
+    // The conversation id that path was found for: a path is used again only
+    // for its own id, so it is never looked for twice (Gipity b0b68d61).
+    let transcriptFor: string | null = null
     let titleReadAt = Number.NEGATIVE_INFINITY
     // Where the look through the project folders goes on from (0.3.22,
     // Gipity 318455a0): the folder last looked in, and for which id. A look
@@ -1670,43 +1682,56 @@ export const register: Register = on => {
     let scanFor: string | null = null
     // `mine` is the check this look belongs to: once that check is replaced
     // the look stops, so two never go through the folders together.
-    const findTranscript = async (mine: () => boolean = () => true): Promise<string | null> => {
-      if (!where.sessionId || !cwdFull || !home) return null
+    // `done` is false only for a look cut short: it ran out of its allowance
+    // or its check was replaced. Anything else that finds nothing is a miss,
+    // as it always was (no home folder known, a list that gave no answer).
+    const lookForTranscript = async (
+      mine: () => boolean = () => true,
+    ): Promise<{ path: string | null; done: boolean }> => {
+      if (!where.sessionId || !cwdFull || !home) return { path: null, done: true }
       const id = where.sessionId
+      if (transcript && transcriptFor === id) return { path: transcript, done: true }
+      const found = (path: string) => {
+        transcript = path
+        transcriptFor = id
+        scanAfter = null
+        return { path, done: true }
+      }
       const expected = transcriptPath(home, cwdFull, id)
-      if (await within($.fs.exists(expected), 2000)) return expected
-      if (!mine()) return null
+      if (await within($.fs.exists(expected), 2000)) return found(expected)
+      if (!mine()) return { path: null, done: false }
       // Another folder spelling (a link, another version): look for the
       // file by this conversation's id under ~/.claude/projects.
       const root = `${home}/.claude/projects`
-      const names = ((await within($.fs.list(root), 3000)) ?? [])
+      const listed = await within($.fs.list(root), 3000)
+      if (!mine()) return { path: null, done: false }
+      const names = (listed ?? [])
         .filter(d => d.kind === 'dir')
         .map(d => d.name)
         .sort()
-      if (!mine()) return null
       if (scanFor !== id) {
         scanFor = id
         scanAfter = null
       }
+      // Taken up after the folder last looked in and round to it again, so
+      // a look that gets to the end has asked every folder.
       const order = scanOrder(names, scanAfter)
       let slow = 0
       for (const name of order) {
-        if (!mine()) return null
+        if (!mine()) return { path: null, done: false }
         const there = await within($.fs.exists(`${root}/${name}/${id}.jsonl`), 1000)
-        if (!mine()) return null
+        if (!mine()) return { path: null, done: false }
         scanAfter = name
-        if (there) {
-          scanAfter = null
-          return `${root}/${name}/${id}.jsonl`
-        }
+        if (there) return found(`${root}/${name}/${id}.jsonl`)
         // No answer in time: only so many of those in one look.
-        if (there === undefined && ++slow >= SCAN_SLOW_MAX) return null
+        if (there === undefined && ++slow >= SCAN_SLOW_MAX) return { path: null, done: false }
       }
       scanAfter = null
-      return null
+      return { path: null, done: true }
     }
+    const findTranscript = async (mine?: () => boolean): Promise<string | null> => (await lookForTranscript(mine)).path
     const readTitle = async () => {
-      transcript ??= await findTranscript()
+      if (!(await findTranscript())) return
       if (!transcript) return
       // Only the end of the file: a transcript can be hundreds of MB.
       const tail = await within(
@@ -1989,7 +2014,6 @@ export const register: Register = on => {
           await gather()
           if (!mine()) return false
           if (isSpareFolder(cwdFull ?? where.folder) && !promptSeen) {
-            transcript = null
             const found = await findTranscript(mine)
             if (!mine()) return false
             if (!found) {
@@ -2082,13 +2106,31 @@ export const register: Register = on => {
         // Resumed in a new process: the id this conversation itself last
         // connected under, read from its own transcript. Never the folder's.
         if (resumed && !previousId && where.sessionId) {
-          resumed = false
           // A fork or /clear this session heard before a reload: its own.
           const mark = (await within($.state.get(NEW_CONVERSATION), 2000))?.value
           if (!mine()) return
           const forked = mark && (mark.sessionId === null || mark.sessionId === where.sessionId)
+          let path: string | null = null
           if (!forked) {
-            const path = resumedTranscript ?? (await findTranscript())
+            if (resumedTranscript) path = resumedTranscript
+            else {
+              const look = await lookForTranscript(mine)
+              if (!mine()) return
+              // Not through the folders yet (Gipity b0b68d61): no check goes
+              // out before this conversation's own transcript has been
+              // looked for, or it would connect under a new code and lose
+              // the session it continues. The next check takes the look up
+              // where it stopped; after RESUME_LOOKS_MAX it goes on without.
+              if (!look.path && !look.done && resumeLooks < RESUME_LOOKS_MAX) {
+                resumeLooks += 1
+                return
+              }
+              path = look.path
+            }
+          }
+          resumed = false
+          resumeLooks = 0
+          if (!forked) {
             const head = path
               ? await within(
                   $.process.run(['head', '-c', String(RESUME_HEAD_BYTES), path], { timeoutMs: 3000 }),

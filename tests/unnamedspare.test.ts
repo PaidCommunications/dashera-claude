@@ -5,6 +5,7 @@ import {
   CONVERSATIONS_KEY,
   isSpareFolder,
   POLL_MS,
+  RESUME_LOOKS_MAX,
   resumedFrom,
   topLevelSessionId,
   transcriptSessionIds,
@@ -453,6 +454,101 @@ test('the look goes on after the folder last looked in, and round to it again', 
   // 15 looks of a second each, with the rest of a check's start-up, stay far
   // below the limit at which a check is replaced as stuck.
   expect(SCAN_SLOW_MAX * 1_000 + 30_000).toBeLessThan(STUCK_CHECK_MS)
+})
+
+// A restart whose transcript is not where its folder's name says: 16 project
+// folders, the first `slowOnes` of which never answer, the next one holding it.
+async function restartedAmongSlowFolders(
+  $: Parameters<Parameters<typeof test>[1]>[0],
+  on: On,
+  slowOnes: number,
+  holds: number | null,
+) {
+  const clock = mock.clock(on)
+  storeOf(on, { [CONVERSATIONS_KEY]: { 'conv-old': { at: Date.now() - 60_000 } } })
+  mock.env(on, { HOME: '/Users/j' })
+  const pad = (i: number) => `p${String(i).padStart(3, '0')}`
+  const asked: string[] = []
+  on('fs.exists', (_, e) => {
+    const m = /\/projects\/p(\d+)\//.exec((e as { path: string }).path)
+    if (!m) return { value: false }
+    const n = Number(m[1])
+    asked.push(pad(n))
+    if (n === holds) return { value: true }
+    return n < slowOnes ? new Promise(() => {}) : { value: false }
+  })
+  const count = holds === null ? slowOnes : 16
+  on('fs.list', () => ({ value: Array.from({ length: count }, (_, i) => ({ name: pad(i), kind: 'dir' })) }))
+  on('session.id', () => ({ value: 'conv-restarted' }))
+  headOf(on, transcript('conv-old', 'conv-restarted'))
+  // The checks, and when each went out.
+  const checks: Check[] = []
+  const at: number[] = []
+  const add = checks.push.bind(checks)
+  checks.push = (...c: Check[]) => {
+    at.push(clock.now())
+    return add(...c)
+  }
+  connector(on, checks, () => '/Users/j/crm')
+  const startedAt = clock.now()
+  await $.session.start({ cwd: '/Users/j/crm', surface: 'desktop', isInteractive: true })
+  return { clock, asked, checks, at, startedAt, pad }
+}
+
+test('a restart whose transcript is past the look\'s allowance still names the session it continues, on its first check (Gipity b0b68d61)', async ($, on) => {
+  // 15 folders give no answer, the 16th holds the transcript: the first
+  // look stops short of it. No check goes out until the next look finds it.
+  const r = await restartedAmongSlowFolders($, on, 15, 15)
+  await r.clock.advance(6_000 + 3 * POLL_MS)
+  expect(r.asked).toContain(r.pad(15))
+  expect(r.checks.length).toBeGreaterThanOrEqual(1)
+  expect(previousOf(r.checks[0]!)).toBe('conv-old')
+  // Found once, then used: the folders are not gone through again.
+  const again = r.asked.length
+  await r.clock.advance(4 * POLL_MS)
+  expect(r.asked.length).toBe(again)
+})
+
+test('the same with the transcript one folder earlier, inside the allowance', async ($, on) => {
+  const r = await restartedAmongSlowFolders($, on, 14, 14)
+  await r.clock.advance(6_000 + 3 * POLL_MS)
+  expect(r.checks.length).toBeGreaterThanOrEqual(1)
+  expect(previousOf(r.checks[0]!)).toBe('conv-old')
+})
+
+test('folders that never answer hold the first check at most RESUME_LOOKS_MAX times; then it goes out, naming no earlier session', async ($, on) => {
+  const r = await restartedAmongSlowFolders($, on, 150, null)
+  await r.clock.advance(6_000 + (RESUME_LOOKS_MAX + 4) * POLL_MS)
+  expect(r.checks.length).toBeGreaterThanOrEqual(1)
+  expect(previousOf(r.checks[0]!)).toBeUndefined()
+  const waited = r.at[0]! - r.startedAt
+  // Held for the looks, and no longer.
+  expect(waited).toBeGreaterThanOrEqual(RESUME_LOOKS_MAX * POLL_MS)
+  expect(waited).toBeLessThanOrEqual(6_000 + (RESUME_LOOKS_MAX + 1) * POLL_MS + SCAN_SLOW_MAX * 1_000)
+  // Each look went on from where the last stopped.
+  r.asked.slice(0, RESUME_LOOKS_MAX * SCAN_SLOW_MAX).forEach((name, i) => expect(name).toBe(r.pad(i)))
+})
+
+test('a spare window that found its conversation does not look for it again (Gipity b0b68d61)', async ($, on) => {
+  const clock = mock.clock(on)
+  storeOf(on, {})
+  mock.env(on, { HOME: '/Users/j' })
+  let looks = 0
+  on('fs.exists', () => {
+    looks += 1
+    return { value: true }
+  })
+  on('fs.list', () => ({ value: [] }))
+  on('session.id', () => ({ value: 'spare-conv' }))
+  const checks: Check[] = []
+  connector(on, checks, () => '/Users/j/.claude-spares/spare-pf5Yaf')
+  await $.session.start({ cwd: '/Users/j/.claude-spares/spare-pf5Yaf', surface: 'desktop', isInteractive: true })
+  await clock.advance(6_000 + POLL_MS)
+  expect(checks.length).toBeGreaterThanOrEqual(1)
+  const after = looks
+  expect(after).toBeGreaterThanOrEqual(1)
+  await clock.advance(4 * POLL_MS)
+  expect(looks).toBe(after)
 })
 
 test('a spare window whose folder is never answered is known from the start-up event, and checks nothing (Gipity 318455a0 point 2)', async ($, on) => {
