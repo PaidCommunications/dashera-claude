@@ -12,7 +12,9 @@ import {
   STUCK_TURN_MS,
   turnIsLive,
   WAITING_MAX_MS,
+  WAITING_ACCEPT,
   WAITING_LABEL,
+  acceptsWaiting,
 } from '../hooks/register'
 import { TRUST_SEED, withCheckIn } from './trust'
 
@@ -23,7 +25,7 @@ import { TRUST_SEED, withCheckIn } from './trust'
 
 const TOOL = 'mcp__dashera__wake_status'
 const DESC =
-  'Yes or no: anything new in Dashera. The plugin sends previousSessionId, activity and activityAt ("Working", "Waiting for you").'
+  'Yes or no: anything new in Dashera. The plugin sends previousSessionId, activity and activityAt.'
 
 type Check = Record<string, unknown>
 type On = Parameters<Parameters<typeof test>[1]>[1]
@@ -264,7 +266,15 @@ test('the waiting label is one of the fixed labels', () => {
 })
 
 const WTOOL = 'mcp__618e79f2-adbe-49a0-a83c-37cbf0b55c46__wake_status'
-async function liveTurn($: Parameters<Parameters<typeof test>[1]>[0], on: On, description: string) {
+async function liveTurn(
+  $: Parameters<Parameters<typeof test>[1]>[0],
+  on: On,
+  description: string,
+  // What the mock Dashera's answers list under `accepts`; undefined leaves
+  // the field out, as a Dashera from before it does. A function is asked on
+  // every answer, so a test can change what is listed part way through.
+  accepts?: unknown | (() => unknown),
+) {
   const clock = mock.clock(on)
   const calls: Check[] = []
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -275,7 +285,14 @@ async function liveTurn($: Parameters<Parameters<typeof test>[1]>[0], on: On, de
   on('tool.call', (_, e) => {
     if (e.tool === WTOOL) {
       calls.push({ ...(e as unknown as Check) })
-      const text = JSON.stringify({ pending: false, marker: null, session: { code: 'S-C0721A', name: null }, pollSeconds: 15 })
+      const listed = typeof accepts === 'function' ? (accepts as () => unknown)() : accepts
+      const text = JSON.stringify({
+        pending: false,
+        marker: null,
+        session: { code: 'S-C0721A', name: null },
+        pollSeconds: 15,
+        ...(listed === undefined ? {} : { accepts: listed }),
+      })
       return { result: [{ type: 'text', text }], text }
     }
     return { result: [{ type: 'text', text: 'ok' }], text: 'ok' }
@@ -289,11 +306,14 @@ async function liveTurn($: Parameters<Parameters<typeof test>[1]>[0], on: On, de
   return { clock, calls }
 }
 
+// The tool's description never names the label: what the plugin sends is
+// decided by the answer's `accepts` alone (Lead 06eb7794).
 const WDESC =
-  'Dashera wake. Each copy sends instance. The plugin reports turnStartedAt, deliveredMarker, activity and activityAt: "Working", "Waiting for you".'
+  'Dashera wake. Each copy sends instance. The plugin reports turnStartedAt, deliveredMarker, activity and activityAt.'
+const TAKES = [WAITING_ACCEPT]
 
 test('a permission prompt during a turn shows as "Waiting for you", and the turn going on replaces it', async ($, on) => {
-  const { clock, calls } = await liveTurn($, on, WDESC)
+  const { clock, calls } = await liveTurn($, on, WDESC, TAKES)
   await $.turn.start({ text: 'q', turnId: 'w1' })
   await $.tool.call({ tool: 'Bash', command: 'make', description: 'build' })
   await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
@@ -315,7 +335,7 @@ test('a permission prompt during a turn shows as "Waiting for you", and the turn
 })
 
 test('a prompt opened just before the 30-minute mark stays "Waiting for you" until it is answered (Gipity 6811cc2e point 5)', async ($, on) => {
-  const { clock, calls } = await liveTurn($, on, WDESC)
+  const { clock, calls } = await liveTurn($, on, WDESC, TAKES)
   await $.turn.start({ text: 'q', turnId: 'w2' })
   const startedAt = String(calls.at(-1)?.turnStartedAt ?? '')
   // A busy turn: a tool call every 4 minutes, up to just before 30 minutes.
@@ -351,16 +371,51 @@ test('a wait counts as a running turn for WAITING_MAX_MS from when it began, wha
   expect(turnIsLive(false, since, began, began + 60_000, null, began)).toBe(false)
 })
 
-test('an older Dashera whose tool list lacks the waiting label never gets it', async ($, on) => {
+test('a Dashera whose answers do not list the waiting label never gets it, whatever its description says', async ($, on) => {
+  // The description names the label, in the very words 0.3.18 matched on.
+  // The answer has no `accepts`, as every Dashera before the field: nothing
+  // is sent. A description is never what decides (Lead 06eb7794).
   const { clock, calls } = await liveTurn(
     $,
     on,
-    'Dashera wake. Each copy sends instance. The plugin reports turnStartedAt, deliveredMarker, activity and activityAt.',
+    'Dashera wake. Each copy sends instance. The plugin reports turnStartedAt, deliveredMarker, activity and activityAt: "Working", "Waiting for you".',
   )
   await $.turn.start({ text: 'q', turnId: 'w2' })
   await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
-  await clock.advance(POLL_MS)
+  await clock.advance(3 * POLL_MS)
   expect(calls.length).toBeGreaterThanOrEqual(1)
   for (const c of calls) expect(c.activity).not.toBe('Waiting for you')
   await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: 'w2', reason: 'answer' })
+})
+
+test('the label follows the answers: sent after an answer lists it, not sent again once an answer stops listing it', async ($, on) => {
+  let listed: unknown = undefined
+  const { clock, calls } = await liveTurn($, on, WDESC, () => listed)
+  await $.turn.start({ text: 'q', turnId: 'w3' })
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  await clock.advance(2 * POLL_MS)
+  for (const c of calls) expect(c.activity).not.toBe('Waiting for you')
+  // The server starts listing it (a release went live): the check after
+  // the first such answer carries the label.
+  listed = [WAITING_ACCEPT, 'something_newer']
+  await clock.advance(2 * POLL_MS)
+  expect(calls.at(-1)!.activity).toBe('Waiting for you')
+  // It stops (a roll back): the check after that answer does not.
+  listed = []
+  const before = calls.length
+  await clock.advance(2 * POLL_MS)
+  expect(calls.length).toBeGreaterThan(before)
+  expect(calls.at(-1)!.activity).not.toBe('Waiting for you')
+  await $.session.state({ status: 'busy' })
+  await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: 'w3', reason: 'answer' })
+})
+
+test('only a list that has the exact token counts as taking the label', () => {
+  expect(acceptsWaiting({ accepts: ['waiting_for_you'] })).toBe(true)
+  expect(acceptsWaiting({ accepts: ['other', 'waiting_for_you'] })).toBe(true)
+  for (const accepts of [undefined, null, [], ['Waiting for you'], ['waiting'], 'waiting_for_you', { waiting_for_you: true }, true, [['waiting_for_you']]])
+    expect(acceptsWaiting({ accepts })).toBe(false)
+  expect(acceptsWaiting(null)).toBe(false)
+  expect(acceptsWaiting(undefined)).toBe(false)
+  expect(acceptsWaiting({})).toBe(false)
 })

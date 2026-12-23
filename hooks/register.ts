@@ -617,11 +617,18 @@ export function activityLabel(tool: string, dasheraPrefixes: Iterable<string> = 
 
 /**
  * The label while the session waits on its person (a permission prompt, a
- * question), 0.3.18 (Dashera task 02d32084): sent only to a Dashera whose
- * tool list names it, so an older one never sees a label it would drop.
+ * question), 0.3.18 (Dashera task 02d32084). It goes only to a Dashera that
+ * said it takes it: its last answer to this copy's check listed
+ * "waiting_for_you" under `accepts`. Never read from the tool's description
+ * (Lead 06eb7794): that text is written for the model and may be reworded or
+ * shortened at any time, and a plugin that matched words in it would stop or
+ * start sending with no change to what the server takes.
  */
 export const WAITING_LABEL: ActivityLabel = 'Waiting for you'
-export const takesWaiting = (t: { description: string }) => /Waiting for you/.test(t.description)
+export const WAITING_ACCEPT = 'waiting_for_you'
+/** Whether a check's answer says this Dashera takes the waiting label. */
+export const acceptsWaiting = (answer: { accepts?: unknown } | null | undefined): boolean =>
+  !!answer && Array.isArray(answer.accepts) && answer.accepts.includes(WAITING_ACCEPT)
 
 /**
  * The Claude app's warm spare process runs in a folder named spare-XXXXXX
@@ -1070,6 +1077,8 @@ type Answer = {
   // Another copy of the plugin checks for this conversation and is the one
   // woken (0.3.5): this copy stops its checks.
   standDown?: boolean
+  /** What this Dashera takes beyond the fields its tool list names (0.3.22). */
+  accepts?: unknown
   // True when Dashera held this call until something changed or the wait
   // ran out (push, 0.3.11): the next check goes again at once.
   push?: boolean
@@ -1107,6 +1116,10 @@ export const register: Register = on => {
   let holding = false
   // This connection refused waitSeconds (0.3.14): plain checks from then on.
   let waitRefused = false
+  // The Dashera tools whose last answer listed the waiting label under
+  // `accepts` (0.3.22). Empty until an answer says so; an answer without it
+  // takes the tool off again.
+  const waitingTaken = new Set<string>()
   // The last check was held by Dashera: the next goes at once.
   let pushed = false
   // The pending marker this copy last saw: Dashera holds a check while it
@@ -2047,7 +2060,7 @@ export const register: Register = on => {
           const turn = sendWhere && turnValue && takesTurnStarted(t) ? turnValue : null
           const delivered = sendWhere && deliveredValue && takesDelivered(t) ? deliveredValue : null
           const act =
-            turn && activityValue && takesActivity(t) && (activityValue.label !== WAITING_LABEL || takesWaiting(t))
+            turn && activityValue && takesActivity(t) && (activityValue.label !== WAITING_LABEL || waitingTaken.has(t.name))
               ? activityValue
               : null
           const tool = turn && inFlight !== null && takesToolInFlight(t) ? inFlight : null
@@ -2106,6 +2119,12 @@ export const register: Register = on => {
           }
           answer = reply.failed ? null : parse(reply.text)
           if (answer) {
+            // Only an answer to a check that named this session says what is
+            // taken; a plain check's answer has no list and changes nothing.
+            if (withDetails) {
+              if (acceptsWaiting(answer)) waitingTaken.add(t.name)
+              else waitingTaken.delete(t.name)
+            }
             pushed = wait && answer.push === true
             knownMarker = answer.pending === true && typeof answer.marker === 'string' ? answer.marker : null
             lastGood = t.name
