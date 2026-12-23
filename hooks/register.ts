@@ -100,6 +100,13 @@ import { PLUGIN_VERSION } from './version'
 // turnStartedAt: a time only, never the tool, its inputs or its output.
 // Only to a Dashera whose wake_status takes it; a copy that stands down
 // sends none. No request of its own.
+//
+// Review 84262015 (23 Dec 2026): the oldest call that hasn't passed the
+// 2 hours is the one that counts, so a hung call from early in the turn
+// doesn't end a turn whose newer call still runs. A call past the 2 hours
+// that still hasn't answered is said on its own, as `toolExpiredSince`, on
+// every check until it answers, with or without a turn's start beside it:
+// Dashera then knows why the turn stopped counting, and says so.
 
 // One live copy per conversation (0.3.8, 16 Nov 2026): a conversation on
 // the Mac Studio got no wake-up from 12 Nov on. Dashera saw two copies
@@ -235,6 +242,28 @@ export const TOOL_IN_FLIGHT_MAX_MS = 2 * 60 * 60_000
 /** Whether a tool call started at `toolSince` still counts as running. */
 export function toolIsLive(toolSince: number | null, now: number): boolean {
   return toolSince !== null && now - toolSince < TOOL_IN_FLIGHT_MAX_MS
+}
+
+/**
+ * The calls that started and haven't answered, read at `now` (review
+ * 84262015). `live`: when the oldest one of this turn still under
+ * TOOL_IN_FLIGHT_MAX_MS started; it alone keeps the turn running.
+ * `expired`: when the oldest one past it started, whatever turn it began
+ * in; it keeps nothing running and is only said.
+ */
+export function toolsInFlightAt(
+  starts: Iterable<number>,
+  turnSince: number,
+  now: number,
+): { live: number | null; expired: number | null } {
+  let live: number | null = null
+  let expired: number | null = null
+  for (const at of starts) {
+    if (now - at >= TOOL_IN_FLIGHT_MAX_MS) {
+      if (expired === null || at < expired) expired = at
+    } else if (at >= turnSince && (live === null || at < live)) live = at
+  }
+  return { live, expired }
 }
 
 /**
@@ -456,6 +485,9 @@ export function turnStartedAtToSend(
 
 /** Whether this Dashera takes the tool-in-flight report (0.3.18; its tool list says so). */
 export const takesToolInFlight = (t: { description: string }) => /toolInFlightSince/.test(t.description)
+
+/** Whether this Dashera takes the report of a call past the 2 hours (0.3.18; its tool list says so). */
+export const takesToolExpired = (t: { description: string }) => /toolExpiredSince/.test(t.description)
 
 /** Whether this Dashera takes the activity label (0.3.7; its tool list says so). */
 export const takesActivity = (t: { description: string }) => /activityAt/.test(t.description)
@@ -1074,20 +1106,19 @@ export const register: Register = on => {
   // Times only: never the tool, its inputs or its output.
   const toolsInFlight = new Map<number, number>()
   let toolSeq = 0
-  const toolSince = (): number | null => {
-    let first: number | null = null
-    for (const at of toolsInFlight.values()) if (at >= runningSince && (first === null || at < first)) first = at
-    return first
-  }
+  // Read at a time: the oldest one still under the 2 hours keeps the turn
+  // running; one past it is only said (review 84262015).
+  const toolsAt = (now: number) => toolsInFlightAt(toolsInFlight.values(), runningSince, now)
   // The main loop's last sign of life (0.3.8): its turn's start or its
   // latest tool call, whichever is later.
   const lastSign = () => Math.max(runningSince, activity?.at ?? Number.NEGATIVE_INFINITY)
-  const turnLive = (now: number) => turnIsLive(running.size > 0, runningSince, lastSign(), now, toolSince())
-  // A turn that never ran or never reported its end: forgotten.
+  const turnLive = (now: number) => turnIsLive(running.size > 0, runningSince, lastSign(), now, toolsAt(now).live)
+  // A turn that never ran or never reported its end: forgotten. Its calls
+  // that haven't answered stay noted (review 84262015): each leaves when it
+  // answers, and until then one past the 2 hours is still said.
   const clearStaleTurn = () => {
     running.clear()
     activity = null
-    toolsInFlight.clear()
   }
 
   // The owner renamed the session in Dashera: the conversation takes that
@@ -1799,9 +1830,10 @@ export const register: Register = on => {
         const extra = sendWhere ? { ...where, ...(sending ? { title: sending } : {}) } : {}
         // The turn report (0.3.6) rides on this same check; never from a
         // copy that stands down.
+        const inFlightNow = toolsAt(at)
         const turnValue = standingDown
           ? null
-          : turnStartedAtToSend(turnLive(at), runningSince, at, turnSent, toolSince())
+          : turnStartedAtToSend(turnLive(at), runningSince, at, turnSent, inFlightNow.live)
         const deliveredValue = standingDown ? null : deliveredPending
         const resultValue = standingDown ? null : deliveryPending
         // Activity (0.3.7): only beside a running turn's start, never "none".
@@ -1809,7 +1841,10 @@ export const register: Register = on => {
           turnValue && turnValue !== 'none' && activity && activity.at >= runningSince ? activity : null
         // Tool in flight (0.3.18): when the oldest call still running in this
         // turn started, only beside a running turn's start. A time, nothing else.
-        const inFlight = turnValue && turnValue !== 'none' ? toolSince() : null
+        const inFlight = turnValue && turnValue !== 'none' ? inFlightNow.live : null
+        // A call past the 2 hours that hasn't answered (review 84262015): said
+        // on every check until it answers, beside a turn's start or without.
+        const expiredTool = standingDown ? null : inFlightNow.expired
         let reported: { turn: string | null; delivered: string | null; result: DeliveryResult | null } | null = null
         for (const t of found) {
           // Continuity: only to a Dashera whose tool takes it (an older tool
@@ -1821,6 +1856,7 @@ export const register: Register = on => {
           const delivered = sendWhere && deliveredValue && takesDelivered(t) ? deliveredValue : null
           const act = turn && activityValue && takesActivity(t) ? activityValue : null
           const tool = turn && inFlight !== null && takesToolInFlight(t) ? inFlight : null
+          const expired = sendWhere && expiredTool !== null && takesToolExpired(t) ? expiredTool : null
           const result = sendWhere && resultValue && takesDeliveryResult(t) ? resultValue : null
           const isBroken = sendWhere && broken && takesDeliveryBroken(t)
           // Push (0.3.11; every check from 0.3.12, turns too): once Dashera
@@ -1833,6 +1869,7 @@ export const register: Register = on => {
             ...(turn ? { turnStartedAt: turn } : {}),
             ...(act ? { activity: act.label, activityAt: new Date(act.at).toISOString() } : {}),
             ...(tool !== null ? { toolInFlightSince: new Date(tool).toISOString() } : {}),
+            ...(expired !== null ? { toolExpiredSince: new Date(expired).toISOString() } : {}),
             ...(delivered ? { deliveredMarker: delivered } : {}),
             ...(result ? { deliveryResult: result } : {}),
             ...(isBroken ? { deliveryBroken: true } : {}),
