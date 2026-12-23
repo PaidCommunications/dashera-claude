@@ -482,13 +482,14 @@ async function restartedAmongSlowFolders(
   on('session.id', () => ({ value: 'conv-restarted' }))
   headOf(on, transcript('conv-old', 'conv-restarted'))
   // The checks, and when each went out.
-  const checks: Check[] = []
   const at: number[] = []
-  const add = checks.push.bind(checks)
-  checks.push = (...c: Check[]) => {
-    at.push(clock.now())
-    return add(...c)
+  class Timed extends Array<Check> {
+    override push(...c: Check[]) {
+      at.push(clock.now())
+      return super.push(...c)
+    }
   }
+  const checks: Check[] = new Timed()
   connector(on, checks, () => '/Users/j/crm')
   const startedAt = clock.now()
   await $.session.start({ cwd: '/Users/j/crm', surface: 'desktop', isInteractive: true })
