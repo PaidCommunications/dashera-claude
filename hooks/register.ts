@@ -224,6 +224,15 @@ export const WAKE_MAX_WAIT_MS = 30_000
  */
 export const STUCK_TURN_MS = 30 * 60_000
 /**
+ * A turn waiting on its person (a permission prompt or a question) counts
+ * as running for at most this long from when the wait began, whatever the
+ * turn's age (Gipity 6811cc2e point 5): a prompt opened 29 minutes into a
+ * turn stays "Waiting for you" until it is answered or the turn ends.
+ */
+export const WAITING_MAX_MS = 2 * 3600_000
+/** Whether a wait that began at `since` still counts (under WAITING_MAX_MS). */
+export const waitingIsLive = (since: number | null, now: number) => since !== null && now - since < WAITING_MAX_MS
+/**
  * A main-loop turn with no sign of life (its start, or a tool call of its
  * own) for this long no longer holds a wake-up (0.3.8): a turn the engine
  * started and never ran, or never reported ending, held one for 30 minutes.
@@ -270,7 +279,8 @@ export function toolsInFlightAt(
  * Whether a main-loop turn still counts as running (0.3.8): one is open,
  * it showed a sign of life under TURN_IDLE_MS ago, and it started under
  * STUCK_TURN_MS ago. From 0.3.18 an open turn with a tool call still
- * running (under TOOL_IN_FLIGHT_MAX_MS) is running whatever its age.
+ * running (under TOOL_IN_FLIGHT_MAX_MS) is running whatever its age, and so
+ * is one waiting on its person (under WAITING_MAX_MS).
  */
 export function turnIsLive(
   open: boolean,
@@ -278,8 +288,10 @@ export function turnIsLive(
   lastSign: number,
   now: number,
   toolSince: number | null = null,
+  waitingSince: number | null = null,
 ): boolean {
   if (open && toolIsLive(toolSince, now)) return true
+  if (open && waitingIsLive(waitingSince, now)) return true
   return open && now - lastSign < TURN_IDLE_MS && now - since < STUCK_TURN_MS
 }
 /** A wake-up the engine dropped is asked again no sooner than this. */
@@ -533,8 +545,10 @@ export function turnStartedAtToSend(
   now: number,
   lastSent: string | null,
   toolSince: number | null = null,
+  waitingSince: number | null = null,
 ): string | null {
-  if (busy && (now - since < STUCK_TURN_MS || toolIsLive(toolSince, now))) return new Date(since).toISOString()
+  if (busy && (now - since < STUCK_TURN_MS || toolIsLive(toolSince, now) || waitingIsLive(waitingSince, now)))
+    return new Date(since).toISOString()
   return lastSent !== null && lastSent !== 'none' ? 'none' : null
 }
 
@@ -1213,7 +1227,11 @@ export const register: Register = on => {
   // The main loop's last sign of life (0.3.8): its turn's start or its
   // latest tool call, whichever is later.
   const lastSign = () => Math.max(runningSince, activity?.at ?? Number.NEGATIVE_INFINITY)
-  const turnLive = (now: number) => turnIsLive(running.size > 0, runningSince, lastSign(), now, toolsAt(now).live)
+  // When the current wait on its person began; only while the label says so.
+  let waitingBegan = 0
+  const waitingSince = () => (activity?.label === WAITING_LABEL ? waitingBegan : null)
+  const turnLive = (now: number) =>
+    turnIsLive(running.size > 0, runningSince, lastSign(), now, toolsAt(now).live, waitingSince())
   // A turn that never ran or never reported its end: forgotten. Its calls
   // that haven't answered stay noted (review 84262015): each leaves when it
   // answers, and until then one past the 2 hours is still said.
@@ -1281,7 +1299,11 @@ export const register: Register = on => {
     if (running.size > 0) {
       try {
         if (e.status === 'waiting') {
-          if (activity?.label !== WAITING_LABEL) activity = { label: WAITING_LABEL, at: await $.clock.now() }
+          if (activity?.label !== WAITING_LABEL) {
+            const now = await $.clock.now()
+            activity = { label: WAITING_LABEL, at: now }
+            waitingBegan = now
+          }
         } else if (activity?.label === WAITING_LABEL) {
           activity = { label: 'Working', at: await $.clock.now() }
         }
@@ -2003,7 +2025,7 @@ export const register: Register = on => {
         const inFlightNow = toolsAt(at)
         const turnValue = standingDown
           ? null
-          : turnStartedAtToSend(turnLive(at), runningSince, at, turnSent, inFlightNow.live)
+          : turnStartedAtToSend(turnLive(at), runningSince, at, turnSent, inFlightNow.live, waitingSince())
         const deliveredValue = standingDown ? null : deliveredPending
         const resultValue = standingDown ? null : deliveryPending
         // Activity (0.3.7): only beside a running turn's start, never "none".

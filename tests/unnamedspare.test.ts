@@ -9,6 +9,9 @@ import {
   topLevelSessionId,
   transcriptSessionIds,
   SPARE_STATUS,
+  STUCK_TURN_MS,
+  turnIsLive,
+  WAITING_MAX_MS,
   WAITING_LABEL,
 } from '../hooks/register'
 import { TRUST_SEED, withCheckIn } from './trust'
@@ -309,6 +312,43 @@ test('a permission prompt during a turn shows as "Waiting for you", and the turn
   // Nothing of the prompt itself is ever sent.
   for (const c of calls) expect(JSON.stringify(c)).not.toContain('permission prompt')
   await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: 'w1', reason: 'answer' })
+})
+
+test('a prompt opened just before the 30-minute mark stays "Waiting for you" until it is answered (Gipity 6811cc2e point 5)', async ($, on) => {
+  const { clock, calls } = await liveTurn($, on, WDESC)
+  await $.turn.start({ text: 'q', turnId: 'w2' })
+  const startedAt = String(calls.at(-1)?.turnStartedAt ?? '')
+  // A busy turn: a tool call every 4 minutes, up to just before 30 minutes.
+  for (let m = 4; m < 30; m += 4) {
+    await clock.advance(4 * 60_000)
+    await $.tool.call({ tool: 'Bash', command: 'make', description: 'build' })
+  }
+  await clock.advance(STUCK_TURN_MS - 28 * 60_000 - 30_000)
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  // 45 minutes into the turn, still waiting on its person.
+  await clock.advance(15 * 60_000)
+  const last = calls.at(-1)!
+  expect(last.activity).toBe('Waiting for you')
+  expect(last.turnStartedAt).not.toBe('none')
+  if (startedAt) expect(last.turnStartedAt).toBe(startedAt)
+  // Answered and finished: the wait ends with it.
+  await $.session.state({ status: 'busy' })
+  await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: 'w2', reason: 'answer' })
+  await clock.advance(POLL_MS)
+  expect(calls.at(-1)!.activity).toBeUndefined()
+})
+
+test('a wait counts as a running turn for WAITING_MAX_MS from when it began, whatever the turn\'s age', () => {
+  const since = 0
+  const began = 29 * 60_000
+  // Past the stuck-turn limit and idle for 5 minutes, but waiting: running.
+  expect(turnIsLive(true, since, began, began + 20 * 60_000, null, began)).toBe(true)
+  expect(turnIsLive(true, since, began, began + WAITING_MAX_MS - 1, null, began)).toBe(true)
+  expect(turnIsLive(true, since, began, began + WAITING_MAX_MS, null, began)).toBe(false)
+  // No wait, the same turn: over.
+  expect(turnIsLive(true, since, began, began + 20 * 60_000, null, null)).toBe(false)
+  // A closed turn never counts.
+  expect(turnIsLive(false, since, began, began + 60_000, null, began)).toBe(false)
 })
 
 test('an older Dashera whose tool list lacks the waiting label never gets it', async ($, on) => {
