@@ -114,3 +114,17 @@ test('a session code is used only when it looks like one', async ($, on) => {
   // No code was filled in: the call went as the agent wrote it.
   expect(checkIns).toEqual([undefined])
 })
+
+// A wake-up is one short line on purpose: the check-in it starts carries the
+// content. It grew from 143 to 209 characters without anyone deciding so
+// (task d72ab154, 27 Dec 2026), so its length has a limit here. A longer
+// line is the owner's decision, not a side effect.
+test('a wake-up is one line of at most 220 characters, and 60 more for each further organization', () => {
+  const id = '0b6f4a1e-6d2c-4c1b-9f43-2a7d8e5b1c01'
+  // The longest name a claude.ai connector's tools get.
+  const prefix = `mcp__${id}__`
+  const one = wakePrompt([id], prefix)
+  expect(one.includes('\n')).toBe(false)
+  expect(one.length).toBeLessThanOrEqual(220)
+  expect(wakePrompt([id, id], prefix).length).toBeLessThanOrEqual(280)
+})
