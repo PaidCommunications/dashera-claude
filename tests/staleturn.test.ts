@@ -393,6 +393,21 @@ test('a queue that loses every line: four lines in two hours, not one a minute',
   expect(r.prompts).toHaveLength(4)
 })
 
+test('behind a turn that never ends, a later line that answers at once waits for its own turn too', async ($, on) => {
+  const r = await live($, on)
+  await $.turn.start({ text: 'never ends', turnId: 'never-2' })
+  r.state.answer = { pending: true, marker: 'm1' }
+  await r.clock.advance(TURN_IDLE_MS + MINUTE)
+  r.state.answer = { pending: true, marker: 'm2' }
+  await r.clock.advance(QUEUED_HOLD_MS + 5 * MINUTE)
+  expect(r.prompts).toHaveLength(2)
+  expect(r.calls.filter(c => c.deliveredMarker)).toHaveLength(0)
+  await $.turn.complete(done('never-2'))
+  await $.turn.start({ text: WAKE, turnId: 'wake-m2' })
+  await r.clock.advance(POLL_MS)
+  expect(r.calls.filter(c => c.deliveredMarker === 'm2')).toHaveLength(1)
+})
+
 test('a turn that never ends: the next wake-up is handed in after 2 hours', async ($, on) => {
   const r = await live($, on, { queue: () => true })
   await $.turn.start({ text: 'never ends', turnId: 'never-1' })

@@ -1658,6 +1658,7 @@ export const register: Register = on => {
         stuckOpen = true
         showSubmit(STUCK_NOTE)
       }
+      const behindStuck = stuckOpen
       const d = due
       delivering = true
       try {
@@ -1686,7 +1687,7 @@ export const register: Register = on => {
         // Its own turn started while the submit was answering: only a turn
         // whose prompt is this wake-up's text, never one that merely began.
         const started = sent.started
-        if (started || (answer === 'entered' && !pastStale)) {
+        if (started || (answer === 'entered' && !behindStuck)) {
           deliveredPending = d.marker
           queueLost = 0
         } else {
