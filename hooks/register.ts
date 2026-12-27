@@ -50,8 +50,8 @@ import { PLUGIN_VERSION } from './version'
 // session was in the middle of a turn, used up that item and nothing raised
 // it again. Now a wake is delivered only when its prompt enters; it waits
 // while the session runs a turn of its own and goes at the first idle check
-// after it (a turn that never reports its end holds it at most
-// STUCK_TURN_MS); and a burst gets its wake-up at most WAKE_MAX_WAIT_MS after
+// after it (a turn that never reports its end holds it until it has been
+// quiet for TURN_IDLE_MS); and a burst gets its wake-up at most WAKE_MAX_WAIT_MS after
 // its first new item, however much keeps arriving (the 2-minute gap is now
 // 30 seconds).
 //
@@ -100,6 +100,12 @@ import { PLUGIN_VERSION } from './version'
 // turnStartedAt: a time only, never the tool, its inputs or its output.
 // Only to a Dashera whose wake_status takes it; a copy that stands down
 // sends none. No request of its own.
+//
+// One wake-up in the queue (0.3.22, task adf04776, 27 Dec 2026): a session
+// that had worked for over 30 minutes counted as stuck, each new item handed
+// in one more prompt, and the engine queued them all: the same line 48 times
+// in one message. A turn that shows signs of life is running whatever its
+// age, and while one wake-up waits in the queue no other is handed in.
 //
 // Review 84262015 (23 Dec 2026): the oldest call that hasn't passed the
 // 2 hours is the one that counts, so a hung call from early in the turn
@@ -219,8 +225,9 @@ export const WAKE_DEBOUNCE_MS = 20_000
  */
 export const WAKE_MAX_WAIT_MS = 30_000
 /**
- * A wake-up waits while the session runs a turn of its own (0.3.3), but a
- * turn that never reported its end holds it no longer than this.
+ * A turn that never reported its end is reported to Dashera no longer than
+ * this. Until 0.3.21 it also ended the wait of a wake-up, so a turn that
+ * worked for longer got one more prompt queued for every new item.
  */
 export const STUCK_TURN_MS = 30 * 60_000
 /**
@@ -267,20 +274,31 @@ export function toolsInFlightAt(
 }
 
 /**
- * Whether a main-loop turn still counts as running (0.3.8): one is open,
- * it showed a sign of life under TURN_IDLE_MS ago, and it started under
- * STUCK_TURN_MS ago. From 0.3.18 an open turn with a tool call still
- * running (under TOOL_IN_FLIGHT_MAX_MS) is running whatever its age.
+ * Whether a main-loop turn still counts as running (0.3.8): one is open and
+ * it showed a sign of life under TURN_IDLE_MS ago, or has a tool call still
+ * running (0.3.18, under TOOL_IN_FLIGHT_MAX_MS). Its age says nothing
+ * (0.3.22): a turn can work for hours.
  */
 export function turnIsLive(
   open: boolean,
-  since: number,
   lastSign: number,
   now: number,
   toolSince: number | null = null,
 ): boolean {
   if (open && toolIsLive(toolSince, now)) return true
-  return open && now - lastSign < TURN_IDLE_MS && now - since < STUCK_TURN_MS
+  return open && now - lastSign < TURN_IDLE_MS
+}
+
+/**
+ * A wake-up waiting in the engine's queue holds the next one this long at
+ * most (0.3.22). One is enough: the check-in it starts reads everything.
+ */
+export const QUEUED_HOLD_MS = 2 * 60 * 60_000
+/** The session idle this long and no turn of the wake-up's own: the queue lost it. */
+export const QUEUE_LOST_MS = 60_000
+/** Whether a wake-up queued at `at` is still taken to be in the queue (0.3.22). */
+export function stillQueued(at: number, idleSince: number | null, now: number): boolean {
+  return now - at < QUEUED_HOLD_MS && (idleSince === null || now - idleSince < QUEUE_LOST_MS)
 }
 /** A wake-up the engine dropped is asked again no sooner than this. */
 export const RETRY_DROPPED_MS = 30_000
@@ -1143,6 +1161,10 @@ export const register: Register = on => {
   let queuedMarker: string | null = null
   // The text of that queued wake-up, to know its turn when it starts (0.3.20).
   let queuedText: string | null = null
+  // When it was queued, and since when no turn has run (0.3.22): while it
+  // waits, no other wake-up is handed in.
+  let queuedAt = 0
+  let queuedIdleSince: number | null = null
   // A wake-up's submit that hasn't answered yet, and whether a turn with its
   // own text started meanwhile (0.3.20): another turn starting during the
   // wait is not the wake-up's.
@@ -1163,7 +1185,7 @@ export const register: Register = on => {
   // The main loop's last sign of life (0.3.8): its turn's start or its
   // latest tool call, whichever is later.
   const lastSign = () => Math.max(runningSince, activity?.at ?? Number.NEGATIVE_INFINITY)
-  const turnLive = (now: number) => turnIsLive(running.size > 0, runningSince, lastSign(), now, toolsAt(now).live)
+  const turnLive = (now: number) => turnIsLive(running.size > 0, lastSign(), now, toolsAt(now).live)
   // A turn that never ran or never reported its end: forgotten. Its calls
   // that haven't answered stay noted (review 84262015): each leaves when it
   // answers, and until then one past the 2 hours is still said.
@@ -1194,29 +1216,35 @@ export const register: Register = on => {
   // idle. A subagent's run is part of a turn the main loop already holds.
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
-      if (submitting && e.text.trim() === submitting.text.trim()) submitting.started = true
+      // The engine may join what waited in its queue into one prompt
+      // (0.3.22): the wake-up's own turn is one whose prompt holds its text.
+      if (submitting && e.text.includes(submitting.text.trim())) submitting.started = true
       const now = await $.clock.now()
+      queuedIdleSince = null
+      // A wake-up that waited in the engine's queue enters with this turn,
+      // and only when this turn's prompt holds that wake-up's own text
+      // (0.3.20): another plugin's prompt, or the person's, can start the
+      // first turn after it.
+      if (queuedMarker && queuedText !== null && e.text.includes(queuedText.trim())) {
+        deliveredPending = queuedMarker
+        queuedMarker = null
+        queuedText = null
+      }
       // A new turn after an idle gap (0.3.8): the turns still open from
       // before it never reported their end, so they are over.
       if (running.size > 0 && !running.has(e.turnId) && !turnLive(now)) clearStaleTurn()
       if (running.size === 0) {
         runningSince = now
         activity = null
-        // A wake-up that waited in the engine's queue enters with this turn,
-        // and only when this turn's prompt is that wake-up's own text
-        // (0.3.20): another plugin's prompt, or the person's, can start the
-        // first turn after it.
-        if (queuedMarker && queuedText !== null && e.text.trim() === queuedText.trim()) {
-          deliveredPending = queuedMarker
-          queuedMarker = null
-          queuedText = null
-        }
       }
       running.add(e.turnId)
     }
     return next(e)
   }).catch(($, e, next) => next(e))
   on('turn.complete', async ($, e, next) => {
+    // Nothing runs now, also after a turn taken for stuck (0.3.22): what
+    // waits in the queue starts within moments, or was lost.
+    if (e.agentId === undefined && queuedMarker) queuedIdleSince = await $.clock.now()
     if (e.agentId === undefined && running.delete(e.turnId) && running.size === 0) {
       // The turn ended: its activity goes with it (0.3.7), and so do its
       // tool calls (0.3.18).
@@ -1246,6 +1274,9 @@ export const register: Register = on => {
       connectedId = null
       previousId = null
     }
+    // What waited in the queue went with it (0.3.22).
+    queuedMarker = null
+    queuedText = null
     // The session ends (0.3.8): the interval and every timer end with it,
     // and the lease is given up. Not after a /clear or a resume: the process
     // goes on under another id, and no session.start follows to start again.
@@ -1580,6 +1611,9 @@ export const register: Register = on => {
       const now = await $.clock.now()
       if (turnLive(now)) return
       if (now < retryAt) return
+      // One wake-up of ours at a time in the engine's queue (0.3.22): this
+      // one stays due, and goes after that one's turn if it is still needed.
+      if (queuedMarker && stillQueued(queuedAt, queuedIdleSince, now)) return
       // A turn is open but shows no life (0.3.8): forget it and deliver. The
       // engine may still be running it (one long command); then it queues
       // the prompt behind it, and it counts as delivered at the next turn.
@@ -1620,6 +1654,9 @@ export const register: Register = on => {
         else {
           queuedMarker = d.marker
           queuedText = text
+          queuedAt = now
+          // Behind a turn taken for stuck, that turn may still be running.
+          queuedIdleSince = pastStale || running.size > 0 ? null : now
         }
         lastMarker = d.marker
         lastWakeAt = now

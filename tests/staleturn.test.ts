@@ -1,7 +1,17 @@
 import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
-import { POLL_MS, STUCK_NOTE, STUCK_TURN_MS, TURN_IDLE_MS, turnIsLive, wakePrompt } from '../hooks/register'
+import {
+  POLL_MS,
+  QUEUED_HOLD_MS,
+  QUEUE_LOST_MS,
+  STUCK_NOTE,
+  STUCK_TURN_MS,
+  stillQueued,
+  TURN_IDLE_MS,
+  turnIsLive,
+  wakePrompt,
+} from '../hooks/register'
 import { trustDashera, withCheckIn } from './trust'
 
 // 0.3.8 (Wake test 3, 16 Nov 2026): after a clean app restart a task
@@ -53,12 +63,19 @@ async function live($: Engine, on: On, opts: { queue?: () => boolean } = {}) {
 
 const done = (turnId: string) => ({ answer: 'done', durationMs: 1000, isAborted: false, turnId, reason: 'answer' as const })
 
-test('turnIsLive: open, a sign of life under 5 min ago, started under 30 min ago', () => {
-  expect(turnIsLive(false, 0, 0, 1000)).toBe(false)
-  expect(turnIsLive(true, 0, 0, TURN_IDLE_MS - 1)).toBe(true)
-  expect(turnIsLive(true, 0, 0, TURN_IDLE_MS)).toBe(false)
-  expect(turnIsLive(true, 0, STUCK_TURN_MS - 1000, STUCK_TURN_MS - 500)).toBe(true)
-  expect(turnIsLive(true, 0, STUCK_TURN_MS, STUCK_TURN_MS)).toBe(false)
+test('turnIsLive: open and a sign of life under 5 min ago, however old it is', () => {
+  expect(turnIsLive(false, 0, 1000)).toBe(false)
+  expect(turnIsLive(true, 0, TURN_IDLE_MS - 1)).toBe(true)
+  expect(turnIsLive(true, 0, TURN_IDLE_MS)).toBe(false)
+  // Hours after it began (0.3.22).
+  expect(turnIsLive(true, 10 * STUCK_TURN_MS, 10 * STUCK_TURN_MS + 500)).toBe(true)
+})
+
+test('stillQueued: for 2 hours at most, and for a minute once the session is idle', () => {
+  expect(stillQueued(0, null, QUEUED_HOLD_MS - 1)).toBe(true)
+  expect(stillQueued(0, null, QUEUED_HOLD_MS)).toBe(false)
+  expect(stillQueued(0, 1000, 1000 + QUEUE_LOST_MS - 1)).toBe(true)
+  expect(stillQueued(0, 1000, 1000 + QUEUE_LOST_MS)).toBe(false)
 })
 
 test('a turn that started and never ran: the wake-up goes after 5 idle minutes, not 30', async ($, on) => {
@@ -201,4 +218,116 @@ test('the wake-up\'s own turn starting while its submit is answering delivers it
   await r.clock.advance(35_000)
   await r.clock.advance(POLL_MS)
   expect(r.calls.filter(c => c.deliveredMarker === 'w8')).toHaveLength(1)
+})
+
+// ---- One wake-up in the queue (0.3.22, task adf04776) ----
+
+const WAKE = wakePrompt(undefined, 'mcp__dashera__')
+const MINUTE = 60_000
+
+test('a turn that works for two hours: no wake-up during it, one after it', async ($, on) => {
+  const r = await live($, on)
+  await $.turn.start({ text: 'a long release', turnId: 'hours-1' })
+  for (let i = 0; i < 120; i++) {
+    await $.tool.call({ tool: 'Read', file_path: '/w/a.ts' })
+    // Something new in Dashera every other minute.
+    if (i % 2 === 0) r.state.answer = { pending: true, marker: `h${i}` }
+    await r.clock.advance(MINUTE)
+  }
+  expect(r.prompts).toHaveLength(0)
+  await $.turn.complete(done('hours-1'))
+  await r.clock.advance(20_000)
+  expect(r.prompts).toEqual([WAKE])
+})
+
+test('a turn that went quiet and goes on: one line in the queue, however much arrives', async ($, on) => {
+  let queue = true
+  const r = await live($, on, { queue: () => queue })
+  await $.turn.start({ text: 'thinking for long', turnId: 'quiet-1' })
+  r.state.answer = { pending: true, marker: 'q0' }
+  await r.clock.advance(TURN_IDLE_MS + MINUTE)
+  expect(r.prompts).toEqual([WAKE])
+  for (let i = 1; i <= 48; i++) {
+    r.state.answer = { pending: true, marker: `q${i}` }
+    await $.tool.call({ tool: 'Read', file_path: '/w/a.ts' })
+    await r.clock.advance(MINUTE)
+  }
+  expect(r.prompts).toEqual([WAKE])
+  // That turn ends, the line's own turn starts, and its check-in reads
+  // everything: nothing is left to say.
+  queue = false
+  await $.turn.complete(done('quiet-1'))
+  await $.turn.start({ text: WAKE, turnId: 'wake-q' })
+  await r.clock.advance(POLL_MS)
+  expect(r.calls.filter(c => c.deliveredMarker === 'q0')).toHaveLength(1)
+  r.state.answer = { pending: false, marker: null }
+  await r.clock.advance(MINUTE)
+  await $.turn.complete(done('wake-q'))
+  await r.clock.advance(5 * MINUTE)
+  expect(r.prompts).toEqual([WAKE])
+})
+
+test('what is still waiting after the queued wake-up gets its own, with its organization', async ($, on) => {
+  const FIRST = '11111111-1111-4111-8111-111111111111'
+  const SECOND = '22222222-2222-4222-8222-222222222222'
+  let queue = true
+  const r = await live($, on, { queue: () => queue })
+  await $.turn.start({ text: 'thinking for long', turnId: 'two-1' })
+  r.state.answer = { pending: true, marker: 'a1', organizationIds: [FIRST] }
+  await r.clock.advance(TURN_IDLE_MS + MINUTE)
+  r.state.answer = { pending: true, marker: 'b1', organizationIds: [SECOND] }
+  await r.clock.advance(2 * MINUTE)
+  const first = wakePrompt([FIRST], 'mcp__dashera__')
+  expect(r.prompts).toEqual([first])
+  queue = false
+  await $.turn.complete(done('two-1'))
+  await $.turn.start({ text: first, turnId: 'wake-a' })
+  await r.clock.advance(MINUTE)
+  expect(r.prompts).toEqual([first])
+  await $.turn.complete(done('wake-a'))
+  await r.clock.advance(MINUTE)
+  expect(r.prompts).toEqual([first, wakePrompt([SECOND], 'mcp__dashera__')])
+})
+
+test('a queued line joined with the person\'s own message counts as its turn', async ($, on) => {
+  let queue = true
+  const r = await live($, on, { queue: () => queue })
+  await $.turn.start({ text: 'thinking for long', turnId: 'join-1' })
+  r.state.answer = { pending: true, marker: 'j1' }
+  await r.clock.advance(TURN_IDLE_MS + MINUTE)
+  queue = false
+  await $.turn.complete(done('join-1'))
+  await $.turn.start({ text: `${WAKE}\nand look at the menu too`, turnId: 'joined' })
+  await r.clock.advance(POLL_MS)
+  expect(r.calls.filter(c => c.deliveredMarker === 'j1')).toHaveLength(1)
+})
+
+test('a line the queue lost holds the next one for a minute of idle time, not for hours', async ($, on) => {
+  let queue = true
+  const r = await live($, on, { queue: () => queue })
+  await $.turn.start({ text: 'thinking for long', turnId: 'lost-1' })
+  r.state.answer = { pending: true, marker: 'l1' }
+  await r.clock.advance(TURN_IDLE_MS + MINUTE)
+  expect(r.prompts).toHaveLength(1)
+  // The person stops that turn, and what was queued goes with it.
+  queue = false
+  await $.turn.complete({ ...done('lost-1'), isAborted: true })
+  r.state.answer = { pending: true, marker: 'l2' }
+  await r.clock.advance(QUEUE_LOST_MS - 20_000)
+  expect(r.prompts).toHaveLength(1)
+  await r.clock.advance(2 * MINUTE)
+  expect(r.prompts).toEqual([WAKE, WAKE])
+})
+
+test('a turn that never ends: the next wake-up is handed in after 2 hours', async ($, on) => {
+  const r = await live($, on, { queue: () => true })
+  await $.turn.start({ text: 'never ends', turnId: 'never-1' })
+  r.state.answer = { pending: true, marker: 'n1' }
+  await r.clock.advance(TURN_IDLE_MS + MINUTE)
+  expect(r.prompts).toHaveLength(1)
+  r.state.answer = { pending: true, marker: 'n2' }
+  await r.clock.advance(QUEUED_HOLD_MS - 5 * MINUTE)
+  expect(r.prompts).toHaveLength(1)
+  await r.clock.advance(10 * MINUTE)
+  expect(r.prompts).toHaveLength(2)
 })

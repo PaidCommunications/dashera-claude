@@ -1,7 +1,7 @@
 import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
-import { MIN_GAP_MS, POLL_MS, WAKE_DEBOUNCE_MS, STUCK_TURN_MS, WAKE_MAX_WAIT_MS, wakePrompt } from '../hooks/register'
+import { MIN_GAP_MS, POLL_MS, STUCK_TURN_MS, TURN_IDLE_MS, WAKE_DEBOUNCE_MS, WAKE_MAX_WAIT_MS, wakePrompt } from '../hooks/register'
 import { trustDashera, withCheckIn } from './trust'
 
 // 0.3.3 (12 Nov 2026): a mention that addressed a live session woke it 23
@@ -112,14 +112,14 @@ test('a subagent turn does not hold the wake-up', async ($, on) => {
   expect(prompts).toEqual([WAKE])
 })
 
-test('a busy turn that never reports its end holds the wake-up at most STUCK_TURN_MS', async ($, on) => {
+test('a turn holds the wake-up while it is busy, and until 5 quiet minutes when it never reports its end (0.3.22)', async ($, on) => {
   const { clock, state, prompts } = await live($, on)
   await $.turn.start({ text: 'stuck', turnId: 'stuck-1' })
   state.answer = { pending: true, marker: 'st1', organizations: ['Example Org'], organizationIds: [ORG] }
-  // Busy all along (0.3.8: an idle one lets go after TURN_IDLE_MS).
-  await busyFor($, clock, STUCK_TURN_MS - 60_000)
+  // Busy for longer than the 30 minutes that used to end the wait.
+  await busyFor($, clock, STUCK_TURN_MS + 10 * 60_000)
   expect(prompts).toHaveLength(0)
-  await busyFor($, clock, 2 * 60_000)
+  await clock.advance(TURN_IDLE_MS + 60_000)
   expect(prompts).toEqual([WAKE])
 })
 

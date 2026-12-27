@@ -76,13 +76,13 @@ test('toolIsLive and turnIsLive: a call in flight keeps an open turn running, fo
   expect(toolIsLive(0, TOOL_IN_FLIGHT_MAX_MS - 1)).toBe(true)
   expect(toolIsLive(0, TOOL_IN_FLIGHT_MAX_MS)).toBe(false)
   // 40 quiet minutes with a call in flight: running.
-  expect(turnIsLive(true, 0, 0, 40 * 60_000, 0)).toBe(true)
+  expect(turnIsLive(true, 0, 40 * 60_000, 0)).toBe(true)
   // The same without one: over (no sign of life for 5 minutes).
-  expect(turnIsLive(true, 0, 0, 40 * 60_000)).toBe(false)
+  expect(turnIsLive(true, 0, 40 * 60_000)).toBe(false)
   // A closed turn is never running, whatever is in flight.
-  expect(turnIsLive(false, 0, 0, 1000, 0)).toBe(false)
+  expect(turnIsLive(false, 0, 1000, 0)).toBe(false)
   // Over 2 hours in flight: stale, judged as before.
-  expect(turnIsLive(true, 0, 0, TOOL_IN_FLIGHT_MAX_MS + 1, 0)).toBe(false)
+  expect(turnIsLive(true, 0, TOOL_IN_FLIGHT_MAX_MS + 1, 0)).toBe(false)
   // The turn's start keeps going out past 30 minutes while a call runs.
   expect(turnStartedAtToSend(true, 0, STUCK_TURN_MS + 1, null, 0)).toBe(new Date(0).toISOString())
   expect(turnStartedAtToSend(true, 0, STUCK_TURN_MS + 1, new Date(0).toISOString())).toBe('none')
