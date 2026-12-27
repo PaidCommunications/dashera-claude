@@ -1174,6 +1174,9 @@ export const register: Register = on => {
   // The organizations it names, and how many in a row the queue lost.
   let queuedOrgs: string[] = []
   let queueLost = 0
+  // A turn taken for stuck may still be running: until it ends or another
+  // starts, what is handed in waits behind it.
+  let stuckOpen = false
   const forgetQueued = () => {
     queuedMarker = null
     queuedText = null
@@ -1236,6 +1239,7 @@ export const register: Register = on => {
       if (submitting && e.text.includes(submitting.text.trim())) submitting.started = true
       const now = await $.clock.now()
       queuedIdleSince = null
+      stuckOpen = false
       // A wake-up that waited in the engine's queue enters with this turn,
       // and only when this turn's prompt holds that wake-up's own text
       // (0.3.20): another plugin's prompt, or the person's, can start the
@@ -1258,6 +1262,7 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => {
     // Nothing runs now, also after a turn taken for stuck (0.3.22): what
     // waits in the queue starts within moments, or was lost.
+    if (e.agentId === undefined) stuckOpen = false
     if (e.agentId === undefined && queuedMarker) queuedIdleSince = await $.clock.now()
     if (e.agentId === undefined && running.delete(e.turnId) && running.size === 0) {
       // The turn ended: its activity goes with it (0.3.7), and so do its
@@ -1650,6 +1655,7 @@ export const register: Register = on => {
       const pastStale = running.size > 0
       if (pastStale) {
         clearStaleTurn()
+        stuckOpen = true
         showSubmit(STUCK_NOTE)
       }
       const d = due
@@ -1688,8 +1694,9 @@ export const register: Register = on => {
           queuedText = text
           queuedOrgs = d.orgs
           queuedAt = now
-          // Behind a turn taken for stuck, that turn may still be running.
-          queuedIdleSince = pastStale || running.size > 0 ? null : now
+          // Behind a turn taken for stuck, now or by an earlier wake-up,
+          // that turn may still be running.
+          queuedIdleSince = stuckOpen || running.size > 0 ? null : now
         }
         lastMarker = d.marker
         lastWakeAt = now

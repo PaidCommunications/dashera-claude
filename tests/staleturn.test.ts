@@ -404,4 +404,7 @@ test('a turn that never ends: the next wake-up is handed in after 2 hours', asyn
   expect(r.prompts).toHaveLength(1)
   await r.clock.advance(10 * MINUTE)
   expect(r.prompts).toHaveLength(2)
+  // That turn may still be running: the second one waits as long.
+  await r.clock.advance(QUEUED_HOLD_MS - 20 * MINUTE)
+  expect(r.prompts).toHaveLength(2)
 })
