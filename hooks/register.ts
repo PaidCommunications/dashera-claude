@@ -1640,9 +1640,11 @@ export const register: Register = on => {
     // A due wake-up starts its turn now, unless the session is running one
     // of its own (then the first idle check sends it), or the engine dropped
     // it a moment ago. Delivered only when the prompt entered.
-    const deliver = async () => {
-      if (!due || delivering || endedPause || !stillPending) return
-      const now = await $.clock.now()
+    const handIn = async () => {
+      // A read that never answers must not hold every later wake-up.
+      const now = await within($.clock.now(), CLOCK_READ_MS)
+      // The read is a wait: the work may be handled by now.
+      if (now === undefined || !due || endedPause || !stillPending) return
       if (turnLive(now)) return
       if (now < retryAt) return
       // One wake-up of ours at a time in the engine's queue (0.3.22): this
@@ -1660,7 +1662,6 @@ export const register: Register = on => {
       }
       const behindStuck = stuckOpen
       const d = due
-      delivering = true
       try {
         const text = wakePrompt(d.orgs, lastGood ? mcpPrefix(lastGood) : null)
         const sent = (submitting = { text, started: false })
@@ -1706,6 +1707,16 @@ export const register: Register = on => {
         if (due === d || due?.marker === d.marker) due = null
       } finally {
         submitting = null
+      }
+    }
+    // One at a time, taken before the first wait: a check and a timer can
+    // both get here for the same wake-up (review 2a15c773).
+    const deliver = async () => {
+      if (!due || delivering || endedPause || !stillPending) return
+      delivering = true
+      try {
+        await handIn()
+      } finally {
         delivering = false
       }
     }

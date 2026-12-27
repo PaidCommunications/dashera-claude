@@ -273,8 +273,15 @@ test('a connector call that fails after its check was replaced starts no fallbac
 function ownClock(on: On) {
   let t = 0
   let hang = false
+  // Held: reads wait for release(), which answers them all at once.
+  let holdReads = false
+  const reads: (() => void)[] = []
   const waits: { due: number; go: () => void }[] = []
-  on('clock.now', () => (hang ? new Promise<never>(() => {}) : { value: t }))
+  on('clock.now', () => {
+    if (hang) return new Promise<never>(() => {})
+    if (holdReads) return new Promise<{ value: number }>(r => reads.push(() => r({ value: t })))
+    return { value: t }
+  })
   for (const kind of ['clock.sleep', 'clock.after', 'clock.every'] as const)
     on(kind, (_, e) => new Promise<{ value: undefined }>(r => waits.push({ due: t + e.ms, go: () => r({ value: undefined }) })))
   const settle = async () => {
@@ -283,6 +290,13 @@ function ownClock(on: On) {
   return {
     now: () => t,
     hang: (v: boolean) => (hang = v),
+    holdReads: () => (holdReads = true),
+    release: async () => {
+      holdReads = false
+      for (const go of reads.splice(0)) go()
+      await settle()
+      await settle()
+    },
     advance: async (ms: number) => {
       const end = t + ms
       for (;;) {
@@ -336,3 +350,52 @@ for (const settles of [true, false])
     await clock.advance(6 * POLL_MS)
     expect(prompts.length).toBe(1)
   })
+
+// Review 2a15c773, point D: both passed the guard before either had read the
+// clock, and the same line was handed in twice.
+test('a check and a timer that reach one taken-back wake-up together hand it in once (0.3.22)', async ($, on) => {
+  const clock = ownClock(on)
+  lease(on)
+  trustDashera(on)
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.id', () => ({ value: 'conv-overlap' }))
+  on('session.cwd', () => ({ value: '/w' }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.log', () => ({ value: undefined }))
+  on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description: DESC, mcp: true }]) }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  // The first line waits in a queue that loses it. Taken back, it is dropped
+  // once, so it stays due.
+  const prompts: string[] = []
+  on('prompt.submit', (_, e) => {
+    prompts.push(e.text)
+    if (prompts.length === 1) return new Promise<never>(() => {})
+    return prompts.length === 2 ? { drop: 'busy' } : { text: e.text }
+  })
+  const check = { hold: false, answer: undefined as undefined | (() => void) }
+  on('tool.call', { tool: TOOL }, async () => {
+    if (check.hold) await new Promise<void>(r => (check.answer = r))
+    return said({ pending: true, marker: 'm-1' })
+  })
+  await $.session.start({ cwd: '/w', surface: 'desktop', isInteractive: true })
+  await clock.advance(95_000)
+  expect(prompts.length).toBe(2)
+  // The person's own turn holds it, and ends while a check is open.
+  await $.turn.start({ text: 'a question', turnId: 'own-1' })
+  check.hold = true
+  await clock.advance(30_000)
+  expect(check.answer).toBeDefined()
+  check.hold = false
+  clock.holdReads()
+  await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: 'own-1', reason: 'answer' })
+  // The timer that follows a turn, and the check's answer.
+  await clock.advance(1_000)
+  check.answer!()
+  await clock.advance(0)
+  expect(prompts.length).toBe(2)
+  await clock.release()
+  expect(prompts.length).toBe(3)
+  await clock.advance(5 * 60_000)
+  expect(prompts.length).toBe(3)
+})
