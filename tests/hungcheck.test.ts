@@ -399,3 +399,35 @@ test('a check and a timer that reach one taken-back wake-up together hand it in 
   await clock.advance(5 * 60_000)
   expect(prompts.length).toBe(3)
 })
+
+// Review ba4c6d5e: the reads after a drop had no limit, and one that never
+// answered held every later wake-up. The first drop sets when to try again;
+// the second also gives up the lease, with a read of its own.
+for (const nth of [1, 2])
+  test(`a clock read that never answers after drop ${nth} does not hold the next wake-up (0.3.22)`, async ($, on) => {
+    const clock = ownClock(on)
+    lease(on)
+    trustDashera(on)
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    on('session.id', () => ({ value: 'conv-drop' }))
+    on('session.cwd', () => ({ value: '/w' }))
+    on('ui.status', () => ({ value: undefined }))
+    on('ui.log', () => ({ value: undefined }))
+    on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description: DESC, mcp: true }]) }))
+    const prompts: string[] = []
+    on('prompt.submit', (_, e) => {
+      prompts.push(e.text)
+      if (prompts.length > nth) return { text: e.text }
+      if (prompts.length === nth) clock.hang(true)
+      return { drop: 'busy' }
+    })
+    on('tool.call', { tool: TOOL }, () => said({ pending: true, marker: 'm-1' }))
+    await $.session.start({ cwd: '/w', surface: 'desktop', isInteractive: true })
+    for (let i = 0; i < 300 && prompts.length < nth; i++) await clock.advance(1_000)
+    expect(prompts.length).toBe(nth)
+    // Only the reads made just after the drop go unanswered.
+    await clock.advance(0)
+    clock.hang(false)
+    await clock.advance(15 * 60_000)
+    expect(prompts.length).toBe(nth + 1)
+  })

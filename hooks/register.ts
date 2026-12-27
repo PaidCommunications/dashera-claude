@@ -1578,7 +1578,7 @@ export const register: Register = on => {
       within($.state.set(LEASE, value, { ifVersion: version }), 2000)
     // Every prompt's submit result (0.3.8): on the status line, to Dashera
     // with the next check, and DROPS_BROKEN drops in a row give up the lease.
-    const recordDelivery = async (result: DeliveryResult, what: string) => {
+    const recordDelivery = async (result: DeliveryResult, what: string, at: number) => {
       deliveryPending = result
       showSubmit(`${what} ${result}`)
       if (result !== 'dropped') {
@@ -1589,7 +1589,7 @@ export const register: Register = on => {
       drops += 1
       if (drops < DROPS_BROKEN || broken) return
       broken = true
-      brokenAt = await $.clock.now()
+      brokenAt = (await within($.clock.now(), CLOCK_READ_MS)) ?? at
       const held = await within($.state.get(LEASE), 2000)
       if (held && held.value?.instance === instance) await writeLease(RELEASED, held.version)
     }
@@ -1673,11 +1673,11 @@ export const register: Register = on => {
           SUBMIT_ANSWER_MS,
         )
         // What became of it, on the status line and to Dashera (0.3.8).
-        await recordDelivery(answer ?? 'queued', pastStale ? 'a turn looked stuck; wake-up' : 'wake-up')
+        await recordDelivery(answer ?? 'queued', pastStale ? 'a turn looked stuck; wake-up' : 'wake-up', now)
         // No answer in time: it waits in the engine's queue, which runs it
         // once the session is idle.
         if (answer === 'dropped') {
-          retryAt = (await $.clock.now()) + RETRY_DROPPED_MS
+          retryAt = ((await within($.clock.now(), CLOCK_READ_MS)) ?? now) + RETRY_DROPPED_MS
           return
         }
         // Entered: the next check tells Dashera (0.3.6). Queued: it enters
@@ -2157,7 +2157,7 @@ export const register: Register = on => {
                 () => 'dropped' as const,
               ),
               SUBMIT_ANSWER_MS,
-            ).then(r => recordDelivery(r ?? 'queued', 'prompt'))
+            ).then(r => recordDelivery(r ?? 'queued', 'prompt', at))
           }
           return
         }
@@ -2286,7 +2286,7 @@ export const register: Register = on => {
               SUBMIT_ANSWER_MS,
             )
             if (!mine()) return
-            await recordDelivery(sent === undefined ? 'queued' : sent ? 'entered' : 'dropped', 'prompt')
+            await recordDelivery(sent === undefined ? 'queued' : sent ? 'entered' : 'dropped', 'prompt', at)
             // No answer in time: it waits in the engine's queue.
             if (sent !== false) {
               notedFor.add(conv)
