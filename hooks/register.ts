@@ -296,9 +296,15 @@ export function turnIsLive(
 export const QUEUED_HOLD_MS = 2 * 60 * 60_000
 /** The session idle this long and no turn of the wake-up's own: the queue lost it. */
 export const QUEUE_LOST_MS = 60_000
-/** Whether a wake-up queued at `at` is still taken to be in the queue (0.3.22). */
-export function stillQueued(at: number, idleSince: number | null, now: number): boolean {
-  return now - at < QUEUED_HOLD_MS && (idleSince === null || now - idleSince < QUEUE_LOST_MS)
+/** Each loss in a row waits this many times longer: 1 minute, 5, 25. */
+export const QUEUE_LOST_GROWTH = 5
+/**
+ * Whether a wake-up queued at `at` is still taken to be in the queue (0.3.22),
+ * `lost` being how many the queue lost in a row before it.
+ */
+export function stillQueued(at: number, idleSince: number | null, now: number, lost = 0): boolean {
+  if (now - at >= QUEUED_HOLD_MS) return false
+  return idleSince === null || now - idleSince < QUEUE_LOST_MS * QUEUE_LOST_GROWTH ** lost
 }
 /** A wake-up the engine dropped is asked again no sooner than this. */
 export const RETRY_DROPPED_MS = 30_000
@@ -1165,6 +1171,15 @@ export const register: Register = on => {
   // waits, no other wake-up is handed in.
   let queuedAt = 0
   let queuedIdleSince: number | null = null
+  // The organizations it names, and how many in a row the queue lost.
+  let queuedOrgs: string[] = []
+  let queueLost = 0
+  const forgetQueued = () => {
+    queuedMarker = null
+    queuedText = null
+    queuedOrgs = []
+    queueLost = 0
+  }
   // A wake-up's submit that hasn't answered yet, and whether a turn with its
   // own text started meanwhile (0.3.20): another turn starting during the
   // wait is not the wake-up's.
@@ -1227,8 +1242,7 @@ export const register: Register = on => {
       // first turn after it.
       if (queuedMarker && queuedText !== null && e.text.includes(queuedText.trim())) {
         deliveredPending = queuedMarker
-        queuedMarker = null
-        queuedText = null
+        forgetQueued()
       }
       // A new turn after an idle gap (0.3.8): the turns still open from
       // before it never reported their end, so they are over.
@@ -1275,8 +1289,7 @@ export const register: Register = on => {
       previousId = null
     }
     // What waited in the queue went with it (0.3.22).
-    queuedMarker = null
-    queuedText = null
+    forgetQueued()
     // The session ends (0.3.8): the interval and every timer end with it,
     // and the lease is given up. Not after a /clear or a resume: the process
     // goes on under another id, and no session.start follows to start again.
@@ -1603,6 +1616,22 @@ export const register: Register = on => {
       due = { marker: burstMarker, orgs: all }
       await deliver()
     }
+    // The queue lost the wake-up it held (0.3.22): what it was for is due
+    // again, with its organizations and what arrived since, in one line.
+    // Nothing else would say it: its marker already counts as handed in.
+    const takeBackLost = (marker: string | null, orgs: string[]) => {
+      if (!queuedMarker) return
+      // A line that names no organization is for all of them.
+      const forAll = queuedOrgs.length === 0 || due?.orgs.length === 0
+      due = {
+        marker: marker ?? due?.marker ?? queuedMarker,
+        orgs: forAll ? [] : [...new Set([...queuedOrgs, ...(due?.orgs ?? []), ...orgs])],
+      }
+      queuedMarker = null
+      queuedText = null
+      queuedOrgs = []
+      queueLost += 1
+    }
     // A due wake-up starts its turn now, unless the session is running one
     // of its own (then the first idle check sends it), or the engine dropped
     // it a moment ago. Delivered only when the prompt entered.
@@ -1613,7 +1642,8 @@ export const register: Register = on => {
       if (now < retryAt) return
       // One wake-up of ours at a time in the engine's queue (0.3.22): this
       // one stays due, and goes after that one's turn if it is still needed.
-      if (queuedMarker && stillQueued(queuedAt, queuedIdleSince, now)) return
+      if (queuedMarker && stillQueued(queuedAt, queuedIdleSince, now, queueLost)) return
+      takeBackLost(null, [])
       // A turn is open but shows no life (0.3.8): forget it and deliver. The
       // engine may still be running it (one long command); then it queues
       // the prompt behind it, and it counts as delivered at the next turn.
@@ -1650,10 +1680,13 @@ export const register: Register = on => {
         // Its own turn started while the submit was answering: only a turn
         // whose prompt is this wake-up's text, never one that merely began.
         const started = sent.started
-        if (started || (answer === 'entered' && !pastStale)) deliveredPending = d.marker
-        else {
+        if (started || (answer === 'entered' && !pastStale)) {
+          deliveredPending = d.marker
+          queueLost = 0
+        } else {
           queuedMarker = d.marker
           queuedText = text
+          queuedOrgs = d.orgs
           queuedAt = now
           // Behind a turn taken for stuck, that turn may still be running.
           queuedIdleSince = pastStale || running.size > 0 ? null : now
@@ -2129,7 +2162,7 @@ export const register: Register = on => {
           // The copy Dashera wakes reports this conversation's turns now.
           turnSent = null
           deliveredPending = null
-          queuedMarker = null
+          forgetQueued()
           deliveryPending = null
           activity = null
           probeAt = at + STAND_DOWN_RECHECK_MS
@@ -2184,6 +2217,12 @@ export const register: Register = on => {
         stillPending = answer.pending === true && !answer.standingBy && answer.connected !== false
         // Handled meanwhile (the agent's own turn checked in): nothing is due.
         if (!stillPending) due = null
+        // The queue lost the line for it (0.3.22): due again, or, with
+        // nothing pending any more, forgotten.
+        if (queuedMarker && !stillQueued(queuedAt, queuedIdleSince, at, queueLost)) {
+          if (stillPending) takeBackLost(answer.marker ?? null, safeOrgIds(answer.organizationIds))
+          else forgetQueued()
+        }
         if (stillPending && answer.marker && answer.marker !== lastMarker) {
           burstMarker = answer.marker
           for (const o of safeOrgIds(answer.organizationIds)) if (!burstOrgs.includes(o)) burstOrgs.push(o)

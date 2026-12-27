@@ -76,6 +76,11 @@ test('stillQueued: for 2 hours at most, and for a minute once the session is idl
   expect(stillQueued(0, null, QUEUED_HOLD_MS)).toBe(false)
   expect(stillQueued(0, 1000, 1000 + QUEUE_LOST_MS - 1)).toBe(true)
   expect(stillQueued(0, 1000, 1000 + QUEUE_LOST_MS)).toBe(false)
+  // After one loss in a row, 5 minutes; after two, 25.
+  expect(stillQueued(0, 1000, 1000 + 5 * QUEUE_LOST_MS - 1, 1)).toBe(true)
+  expect(stillQueued(0, 1000, 1000 + 5 * QUEUE_LOST_MS, 1)).toBe(false)
+  expect(stillQueued(0, 1000, 1000 + 25 * QUEUE_LOST_MS - 1, 2)).toBe(true)
+  expect(stillQueued(0, 1000, 1000 + 25 * QUEUE_LOST_MS, 2)).toBe(false)
 })
 
 test('a turn that started and never ran: the wake-up goes after 5 idle minutes, not 30', async ($, on) => {
@@ -317,6 +322,75 @@ test('a line the queue lost holds the next one for a minute of idle time, not fo
   expect(r.prompts).toHaveLength(1)
   await r.clock.advance(2 * MINUTE)
   expect(r.prompts).toEqual([WAKE, WAKE])
+})
+
+test('a lost line with nothing newer: the same work is said once more, with its organization', async ($, on) => {
+  const FIRST = '11111111-1111-4111-8111-111111111111'
+  const line = wakePrompt([FIRST], 'mcp__dashera__')
+  let queue = true
+  const r = await live($, on, { queue: () => queue })
+  await $.turn.start({ text: 'thinking for long', turnId: 'alone-1' })
+  r.state.answer = { pending: true, marker: 'l1', organizationIds: [FIRST] }
+  await r.clock.advance(TURN_IDLE_MS + MINUTE)
+  expect(r.prompts).toEqual([line])
+  queue = false
+  await $.turn.complete({ ...done('alone-1'), isAborted: true })
+  await r.clock.advance(QUEUE_LOST_MS - 20_000)
+  expect(r.prompts).toEqual([line])
+  await r.clock.advance(2 * MINUTE)
+  expect(r.prompts).toEqual([line, line])
+  // That one entered: nothing more for the same work.
+  await $.turn.start({ text: line, turnId: 'wake-l1' })
+  await r.clock.advance(POLL_MS)
+  expect(r.calls.filter(c => c.deliveredMarker === 'l1')).toHaveLength(1)
+  await $.turn.complete(done('wake-l1'))
+  await r.clock.advance(30 * MINUTE)
+  expect(r.prompts).toEqual([line, line])
+})
+
+test('a lost line and newer work: one line that names both organizations', async ($, on) => {
+  const FIRST = '11111111-1111-4111-8111-111111111111'
+  const SECOND = '22222222-2222-4222-8222-222222222222'
+  let queue = true
+  const r = await live($, on, { queue: () => queue })
+  await $.turn.start({ text: 'thinking for long', turnId: 'both-1' })
+  r.state.answer = { pending: true, marker: 'l1', organizationIds: [FIRST] }
+  await r.clock.advance(TURN_IDLE_MS + MINUTE)
+  queue = false
+  await $.turn.complete({ ...done('both-1'), isAborted: true })
+  r.state.answer = { pending: true, marker: 'l2', organizationIds: [SECOND] }
+  await r.clock.advance(10 * MINUTE)
+  expect(r.prompts).toEqual([
+    wakePrompt([FIRST], 'mcp__dashera__'),
+    wakePrompt([FIRST, SECOND], 'mcp__dashera__'),
+  ])
+})
+
+test('a lost line whose work was handled meanwhile is not said again', async ($, on) => {
+  let queue = true
+  const r = await live($, on, { queue: () => queue })
+  await $.turn.start({ text: 'thinking for long', turnId: 'handled-1' })
+  r.state.answer = { pending: true, marker: 'l1' }
+  await r.clock.advance(TURN_IDLE_MS + MINUTE)
+  queue = false
+  await $.turn.complete({ ...done('handled-1'), isAborted: true })
+  r.state.answer = { pending: false, marker: null }
+  await r.clock.advance(30 * MINUTE)
+  expect(r.prompts).toEqual([WAKE])
+})
+
+test('a queue that loses every line: four lines in two hours, not one a minute', async ($, on) => {
+  const r = await live($, on, { queue: () => true })
+  await $.turn.start({ text: 'thinking for long', turnId: 'loses-1' })
+  r.state.answer = { pending: true, marker: 'l1' }
+  await r.clock.advance(TURN_IDLE_MS + MINUTE)
+  await $.turn.complete({ ...done('loses-1'), isAborted: true })
+  await r.clock.advance(4 * MINUTE)
+  expect(r.prompts).toHaveLength(2)
+  await r.clock.advance(6 * MINUTE)
+  expect(r.prompts).toHaveLength(3)
+  await r.clock.advance(110 * MINUTE)
+  expect(r.prompts).toHaveLength(4)
 })
 
 test('a turn that never ends: the next wake-up is handed in after 2 hours', async ($, on) => {
