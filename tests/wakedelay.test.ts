@@ -2,7 +2,7 @@ import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
 import { MIN_GAP_MS, POLL_MS, STUCK_TURN_MS, TURN_IDLE_MS, WAKE_DEBOUNCE_MS, WAKE_MAX_WAIT_MS, wakePrompt } from '../hooks/register'
-import { trustDashera, withCheckIn } from './trust'
+import { trustDashera, withCheckIn, runsTurn } from './trust'
 
 // 0.3.3 (12 Nov 2026): a mention that addressed a live session woke it 23
 // minutes late once and never another time (found 3h44m later). 0.3.2 marked
@@ -30,12 +30,13 @@ async function live($: Engine, on: On, opts: { drop?: () => boolean } = {}) {
     const text = JSON.stringify({ ...state.answer, session: { code: 'S-C0721A', name: null }, pollSeconds: 15 })
     return { result: [{ type: 'text', text }], text }
   })
-  on('prompt.submit', (_, e) => {
+  on('prompt.submit', async (_, e) => {
     if (opts.drop?.()) {
       dropped.push(e.text)
       return { drop: 'the engine refused it' }
     }
     prompts.push(e.text)
+    await runsTurn($, e.text)
     return { text: e.text }
   })
   on('tool.call', { tool: 'Read' }, () => ({ result: [{ type: 'text', text: 'ok' }], text: 'ok' }))

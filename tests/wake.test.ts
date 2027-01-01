@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import { dropWhereAfter, wakePrompt } from '../hooks/register'
-import { trustDashera, withCheckIn } from './trust'
+import { trustDashera, withCheckIn, runsTurn, turnStubs } from './trust'
 
 const TOOL = 'mcp__dashera__wake_status'
 
@@ -27,8 +27,10 @@ test('wakes once per new marker, never closer than MIN_GAP_MS', async ($, on) =>
     const text = JSON.stringify({ ...answer, pollSeconds: 45 })
     return { result: [{ type: 'text', text }], text }
   })
-  on('prompt.submit', (_, e) => {
+  turnStubs(on)
+  on('prompt.submit', async (_, e) => {
     prompts.push(e.text)
+    await runsTurn($, e.text)
     return { text: e.text }
   })
   on('ui.status', () => ({ value: undefined }))
@@ -85,8 +87,10 @@ test('finds Dashera under a connector named by an id', async ($, on) => {
     const text = JSON.stringify({ pending: true, marker: 'm1', pollSeconds: 30 })
     return { result: [{ type: 'text', text }], text }
   })
-  on('prompt.submit', (_, e) => {
+  turnStubs(on)
+  on('prompt.submit', async (_, e) => {
     prompts.push(e.text)
+    await runsTurn($, e.text)
     return { text: e.text }
   })
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
@@ -112,8 +116,10 @@ test('still checks when an older connector refuses the session details', async (
     const text = JSON.stringify({ pending: true, marker: 'z', pollSeconds: 30 })
     return { result: [{ type: 'text', text }], text }
   })
-  on('prompt.submit', (_, e) => {
+  turnStubs(on)
+  on('prompt.submit', async (_, e) => {
     prompts.push(e.text)
+    await runsTurn($, e.text)
     return { text: e.text }
   })
   await $.session.start({ cwd: '/x/proj', surface: 'desktop', isInteractive: true })
@@ -143,8 +149,10 @@ test('asks the connector directly first', async ($, on) => {
     const text = JSON.stringify({ pending: true, marker: 'd1', pollSeconds: 30 })
     return { value: { content: [{ type: 'text', text }], isError: false } }
   })
-  on('prompt.submit', (_, e) => {
+  turnStubs(on)
+  on('prompt.submit', async (_, e) => {
     prompts.push(e.text)
+    await runsTurn($, e.text)
     return { text: e.text }
   })
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
@@ -203,8 +211,10 @@ test('with two Dashera connectors, uses the one a permission rule allows', async
     const text = 'Error: The server-side auto mode classifier gave no verdict'
     return { result: text, text }
   })
-  on('prompt.submit', (_, e) => {
+  turnStubs(on)
+  on('prompt.submit', async (_, e) => {
     prompts.push(e.text)
+    await runsTurn($, e.text)
     return { text: e.text }
   })
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
@@ -234,8 +244,10 @@ test('asks once, through the agent, for the one-tool rule when auto mode blocks 
     const text = 'Error: The server-side auto mode classifier gave no verdict'
     return { result: text, text }
   })
-  on('prompt.submit', (_, e) => {
+  turnStubs(on)
+  on('prompt.submit', async (_, e) => {
     prompts.push(e.text)
+    await runsTurn($, e.text)
     return { text: e.text }
   })
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
@@ -257,8 +269,10 @@ test("doesn't ask for a rule when the connector itself refuses", async ($, on) =
     value: { content: [{ type: 'text', text: 'Unauthorized' }], isError: true },
   }))
   on('tool.call', { tool: TOOL }, () => ({ isError: true, result: 'Unauthorized', text: 'Unauthorized' }))
-  on('prompt.submit', (_, e) => {
+  turnStubs(on)
+  on('prompt.submit', async (_, e) => {
     prompts.push(e.text)
+    await runsTurn($, e.text)
     return { text: e.text }
   })
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
@@ -302,8 +316,10 @@ test('stands by, and says so, while a newer session of the agent is live', async
     const text = JSON.stringify({ pending: false, marker: null, standingBy: true, pollSeconds: 30 })
     return { result: [{ type: 'text', text }], text }
   })
-  on('prompt.submit', (_, e) => {
+  turnStubs(on)
+  on('prompt.submit', async (_, e) => {
     prompts.push(e.text)
+    await runsTurn($, e.text)
     return { text: e.text }
   })
   on('ui.status', (_, e) => {
@@ -384,8 +400,10 @@ test('a check that never answers gives up (held: after 65 s), and the next one s
     const text = JSON.stringify({ pending: true, marker: 'm1', pollSeconds: 30 })
     return { result: [{ type: 'text', text }], text }
   })
-  on('prompt.submit', (_, e) => {
+  turnStubs(on)
+  on('prompt.submit', async (_, e) => {
     prompts.push(e.text)
+    await runsTurn($, e.text)
     return { text: e.text }
   })
   on('ui.status', () => ({ value: undefined }))
@@ -437,8 +455,10 @@ test('says when this conversation is open but not connected (opt-in, 5 Nov 2026)
     })
     return { result: [{ type: 'text', text }], text }
   })
-  on('prompt.submit', (_, e) => {
+  turnStubs(on)
+  on('prompt.submit', async (_, e) => {
     prompts.push(e.text)
+    await runsTurn($, e.text)
     return { text: e.text }
   })
   on('ui.status', (_, e) => {

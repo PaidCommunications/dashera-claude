@@ -306,6 +306,10 @@ export function stillQueued(at: number, idleSince: number | null, now: number, l
   if (now - at >= QUEUED_HOLD_MS) return false
   return idleSince === null || now - idleSince < QUEUE_LOST_MS * QUEUE_LOST_GROWTH ** lost
 }
+/** One wake-up is handed in at most this often when no turn starts for it. */
+export const LOST_TRIES = 3
+/** What the status line says once that many tries started no turn. */
+export const NOT_ENTERING_STATUS = 'Dashera: wake-ups start no turn here (send any message to check in)'
 /** A wake-up the engine dropped is asked again no sooner than this. */
 export const RETRY_DROPPED_MS = 30_000
 /** How long a submit may take to answer before it counts as queued. */
@@ -1174,6 +1178,9 @@ export const register: Register = on => {
   // The organizations it names, and how many in a row the queue lost.
   let queuedOrgs: string[] = []
   let queueLost = 0
+  // LOST_TRIES hand-ins of one wake-up started no turn: said on the status
+  // line and to Dashera until a wake-up's own turn starts.
+  let notEntering = false
   // A turn taken for stuck may still be running: until it ends or another
   // starts, what is handed in waits behind it.
   let stuckOpen = false
@@ -1247,6 +1254,8 @@ export const register: Register = on => {
       if (queuedMarker && queuedText !== null && e.text.includes(queuedText.trim())) {
         deliveredPending = queuedMarker
         forgetQueued()
+        deliveryPending = 'entered'
+        notEntering = false
       }
       // A new turn after an idle gap (0.3.8): the turns still open from
       // before it never reported their end, so they are over.
@@ -1570,7 +1579,8 @@ export const register: Register = on => {
     let submitClear: Timer | null = null
     const say = (text: string) => {
       shown = text
-      void $.ui.status(submitNote ? `${text} · ${submitNote}` : text)
+      const line = notEntering ? NOT_ENTERING_STATUS : text
+      void $.ui.status(submitNote ? `${line} · ${submitNote}` : line)
     }
     // The lease's writes; null when $.state can't be read (then this copy
     // checks as it always did).
@@ -1636,6 +1646,14 @@ export const register: Register = on => {
       queuedText = null
       queuedOrgs = []
       queueLost += 1
+      if (queueLost < LOST_TRIES) return
+      // Tried enough (a prompt can be accepted and never run): this one is
+      // let go. The next new work gets its own tries.
+      due = null
+      queueLost = 0
+      notEntering = true
+      deliveryPending = 'dropped'
+      say(shown ?? 'Live on Dashera')
     }
     // A due wake-up starts its turn now, unless the session is running one
     // of its own (then the first idle check sends it), or the engine dropped
@@ -1660,7 +1678,6 @@ export const register: Register = on => {
         stuckOpen = true
         showSubmit(STUCK_NOTE)
       }
-      const behindStuck = stuckOpen
       const d = due
       try {
         const text = wakePrompt(d.orgs, lastGood ? mcpPrefix(lastGood) : null)
@@ -1673,24 +1690,26 @@ export const register: Register = on => {
           SUBMIT_ANSWER_MS,
         )
         // What became of it, on the status line and to Dashera (0.3.8).
-        await recordDelivery(answer ?? 'queued', pastStale ? 'a turn looked stuck; wake-up' : 'wake-up', now)
+        // "entered" only says the prompt was accepted: delivered is when a
+        // turn of its own starts.
+        const outcome = answer === 'entered' && !sent.started ? 'queued' : (answer ?? 'queued')
+        await recordDelivery(outcome, pastStale ? 'a turn looked stuck; wake-up' : 'wake-up', now)
         // No answer in time: it waits in the engine's queue, which runs it
         // once the session is idle.
         if (answer === 'dropped') {
           retryAt = ((await within($.clock.now(), CLOCK_READ_MS)) ?? now) + RETRY_DROPPED_MS
           return
         }
-        // Entered: the next check tells Dashera (0.3.6). Queued: it enters
-        // with the next turn, and is told then (a turn that started while
-        // the submit was answering is that turn).
-        // Past a stale turn, "entered" may mean queued behind it: delivered
-        // only once a turn of its own has started.
+        // Started: the next check tells Dashera (0.3.6). Otherwise it waits
+        // for a turn of its own, and is told then; one that never starts is
+        // tried again, LOST_TRIES times in all.
         // Its own turn started while the submit was answering: only a turn
         // whose prompt is this wake-up's text, never one that merely began.
         const started = sent.started
-        if (started || (answer === 'entered' && !behindStuck)) {
+        if (started) {
           deliveredPending = d.marker
           queueLost = 0
+          notEntering = false
         } else {
           queuedMarker = d.marker
           queuedText = text
@@ -2065,7 +2084,7 @@ export const register: Register = on => {
           const tool = turn && inFlight !== null && takesToolInFlight(t) ? inFlight : null
           const expired = sendWhere && expiredTool !== null && takesToolExpired(t) ? expiredTool : null
           const result = sendWhere && resultValue && takesDeliveryResult(t) ? resultValue : null
-          const isBroken = sendWhere && broken && takesDeliveryBroken(t)
+          const isBroken = sendWhere && (broken || notEntering) && takesDeliveryBroken(t)
           // Push (0.3.11; every check from 0.3.12, turns too): once Dashera
           // can hold a check, no check runs on a timer. A turn's report rides
           // on each new held check; knownMarker lets Dashera hold while the

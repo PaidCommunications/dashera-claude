@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { LiveCopyLease } from '../types'
 import { checkIsStuck, POLL_MS, STUCK_CHECK_MS, TOOL_LIST_TIMEOUT_MS, WAIT_TIMEOUT_MS } from '../hooks/register'
-import { trustDashera, withCheckIn } from './trust'
+import { trustDashera, withCheckIn, runsTurn, turnStubs } from './trust'
 
 // 0.3.21 (Dashera task 02d32084, part 5; S-FC65C9, 18 Dec 2026). A tool list
 // that never answered while an MCP server reconnected held one check open
@@ -107,8 +107,10 @@ test('a replaced check that answers late changes nothing: the marker, the order 
     ]),
   }))
   const prompts: string[] = []
-  on('prompt.submit', (_, e) => {
+  turnStubs(on)
+  on('prompt.submit', async (_, e) => {
     prompts.push(e.text)
+    await runsTurn($, e.text)
     return { text: e.text }
   })
   const calls: { tool: string; at: number; args: Args }[] = []
@@ -326,8 +328,10 @@ for (const settles of [true, false])
     on('ui.log', () => ({ value: undefined }))
     on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description: DESC, mcp: true }]) }))
     const prompts: string[] = []
-    on('prompt.submit', (_, e) => {
+    turnStubs(on)
+    on('prompt.submit', async (_, e) => {
       prompts.push(e.text)
+      await runsTurn($, e.text)
       return { text: e.text }
     })
     // The clock stops answering as the first pending answer is given.
@@ -368,10 +372,12 @@ test('a check and a timer that reach one taken-back wake-up together hand it in 
   // The first line waits in a queue that loses it. Taken back, it is dropped
   // once, so it stays due.
   const prompts: string[] = []
-  on('prompt.submit', (_, e) => {
+  on('prompt.submit', async (_, e) => {
     prompts.push(e.text)
     if (prompts.length === 1) return new Promise<never>(() => {})
-    return prompts.length === 2 ? { drop: 'busy' } : { text: e.text }
+    if (prompts.length === 2) return { drop: 'busy' }
+    await runsTurn($, e.text)
+    return { text: e.text }
   })
   const check = { hold: false, answer: undefined as undefined | (() => void) }
   on('tool.call', { tool: TOOL }, async () => {
@@ -415,9 +421,13 @@ for (const nth of [1, 2])
     on('ui.log', () => ({ value: undefined }))
     on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description: DESC, mcp: true }]) }))
     const prompts: string[] = []
-    on('prompt.submit', (_, e) => {
+    turnStubs(on)
+    on('prompt.submit', async (_, e) => {
       prompts.push(e.text)
-      if (prompts.length > nth) return { text: e.text }
+      if (prompts.length > nth) {
+        await runsTurn($, e.text)
+        return { text: e.text }
+      }
       if (prompts.length === nth) clock.hang(true)
       return { drop: 'busy' }
     })

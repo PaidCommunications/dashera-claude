@@ -10,9 +10,8 @@ import {
   stillQueued,
   TURN_IDLE_MS,
   turnIsLive,
-  wakePrompt,
-} from '../hooks/register'
-import { trustDashera, withCheckIn } from './trust'
+  wakePrompt, LOST_TRIES, NOT_ENTERING_STATUS } from '../hooks/register'
+import { trustDashera, withCheckIn, runsTurn } from './trust'
 
 // 0.3.8 (Wake test 3, 16 Nov 2026): after a clean app restart a task
 // notification was dequeued as a turn at 16:33:30Z, but the model ran only
@@ -25,7 +24,7 @@ const TOOL = 'mcp__dashera__wake_status'
 const DESCRIPTION = 'Dashera wake. Each copy sends instance. The plugin reports turnStartedAt and deliveredMarker.'
 type Args = Record<string, unknown>
 
-async function live($: Engine, on: On, opts: { queue?: () => boolean } = {}) {
+async function live($: Engine, on: On, opts: { queue?: () => boolean; held?: () => boolean; description?: string } = {}) {
   const clock = mock.clock(on)
   const state = { answer: { pending: false, marker: null } as Record<string, unknown> }
   const calls: Args[] = []
@@ -34,7 +33,7 @@ async function live($: Engine, on: On, opts: { queue?: () => boolean } = {}) {
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: 'sess-stale' }))
   on('session.cwd', () => ({ value: '/w' }))
-  on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description: DESCRIPTION, mcp: true }]) }))
+  on('tool.list', () => ({ value: withCheckIn([{ name: TOOL, description: opts.description ?? DESCRIPTION, mcp: true }]) }))
   trustDashera(on)
   on('tool.call', (_, e) => {
     if (e.tool === TOOL) {
@@ -48,6 +47,8 @@ async function live($: Engine, on: On, opts: { queue?: () => boolean } = {}) {
     prompts.push(e.text)
     // Queued behind a running turn: no answer for longer than the plugin waits.
     if (opts.queue?.()) await clock.sleep(40_000)
+    // Held: accepted at once, and no turn of its own yet.
+    else if (!opts.held?.()) await runsTurn($, e.text)
     return { text: e.text }
   })
   on('ui.status', (_, e) => {
@@ -157,7 +158,7 @@ test('a wake-up queued behind a long command is marked delivered when its turn s
 })
 
 test('past a stale turn, a submit that answers at once still waits for its own turn to count', async ($, on) => {
-  const r = await live($, on)
+  const r = await live($, on, { held: () => true })
   await $.turn.start({ text: 'long build', turnId: 'long-2' })
   r.state.answer = { pending: true, marker: 'w5' }
   await r.clock.advance(TURN_IDLE_MS + 60_000)
@@ -379,7 +380,7 @@ test('a lost line whose work was handled meanwhile is not said again', async ($,
   expect(r.prompts).toEqual([WAKE])
 })
 
-test('a queue that loses every line: four lines in two hours, not one a minute', async ($, on) => {
+test('a queue that loses every line: three tries in ten minutes, then it is said', async ($, on) => {
   const r = await live($, on, { queue: () => true })
   await $.turn.start({ text: 'thinking for long', turnId: 'loses-1' })
   r.state.answer = { pending: true, marker: 'l1' }
@@ -390,11 +391,11 @@ test('a queue that loses every line: four lines in two hours, not one a minute',
   await r.clock.advance(6 * MINUTE)
   expect(r.prompts).toHaveLength(3)
   await r.clock.advance(110 * MINUTE)
-  expect(r.prompts).toHaveLength(4)
+  expect(r.prompts).toHaveLength(LOST_TRIES)
 })
 
 test('behind a turn that never ends, a later line that answers at once waits for its own turn too', async ($, on) => {
-  const r = await live($, on)
+  const r = await live($, on, { held: () => true })
   await $.turn.start({ text: 'never ends', turnId: 'never-2' })
   r.state.answer = { pending: true, marker: 'm1' }
   await r.clock.advance(TURN_IDLE_MS + MINUTE)
@@ -422,4 +423,36 @@ test('a turn that never ends: the next wake-up is handed in after 2 hours', asyn
   // That turn may still be running: the second one waits as long.
   await r.clock.advance(QUEUED_HOLD_MS - 20 * MINUTE)
   expect(r.prompts).toHaveLength(2)
+})
+
+test('accepted and never run: not delivered, tried three times, and Live does not hide it', async ($, on) => {
+  let held = true
+  const r = await live($, on, { held: () => held })
+  r.state.answer = { pending: true, marker: 'h1' }
+  await r.clock.advance(50_000)
+  expect(r.prompts).toEqual([WAKE])
+  expect(r.calls.filter(c => c.deliveredMarker)).toHaveLength(0)
+  await r.clock.advance(60 * MINUTE)
+  expect(r.prompts).toEqual([WAKE, WAKE, WAKE])
+  expect(r.calls.filter(c => c.deliveredMarker)).toHaveLength(0)
+  expect(r.statuses.at(-1)).toBe(NOT_ENTERING_STATUS)
+  // Newer work gets its own tries, and a turn that runs ends the note.
+  held = false
+  r.state.answer = { pending: true, marker: 'h2' }
+  await r.clock.advance(2 * MINUTE)
+  expect(r.prompts).toHaveLength(4)
+  expect(r.calls.filter(c => c.deliveredMarker === 'h2')).toHaveLength(1)
+  expect(r.statuses.at(-1)).not.toBe(NOT_ENTERING_STATUS)
+})
+
+test('after the last try Dashera is told the prompt was dropped and delivery is broken', async ($, on) => {
+  const r = await live($, on, {
+    held: () => true,
+    description: `${DESCRIPTION} Takes deliveryResult and deliveryBroken.`,
+  })
+  r.state.answer = { pending: true, marker: 'h3' }
+  await r.clock.advance(60 * MINUTE)
+  expect(r.calls.some(c => c.deliveryResult === 'entered')).toBe(false)
+  expect(r.calls.some(c => c.deliveryResult === 'dropped')).toBe(true)
+  expect(r.calls.some(c => c.deliveryBroken === true)).toBe(true)
 })
