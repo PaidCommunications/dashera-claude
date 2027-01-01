@@ -1180,6 +1180,8 @@ export const register: Register = on => {
   // The organizations it names, and how many in a row the queue lost.
   let queuedOrgs: string[] = []
   let queueLost = 0
+  // The marker those losses are counted for.
+  let lostMarker: string | null = null
   // LOST_TRIES hand-ins of one wake-up started no turn: said on the status
   // line and to Dashera until a wake-up's own turn starts.
   let notEntering = false
@@ -1646,6 +1648,7 @@ export const register: Register = on => {
       const wanted = marker ?? due?.marker ?? queuedMarker
       // Newer work than the lost line named hasn't been tried yet.
       queueLost = wanted === queuedMarker ? queueLost + 1 : 0
+      lostMarker = wanted
       due = {
         marker: wanted,
         orgs: forAll ? [] : [...new Set([...queuedOrgs, ...(due?.orgs ?? []), ...orgs])],
@@ -1688,6 +1691,11 @@ export const register: Register = on => {
         showSubmit(STUCK_NOTE)
       }
       const d = due
+      // Other work than the count is for (it can replace a refused retry).
+      if (d.marker !== lostMarker) {
+        lostMarker = d.marker
+        queueLost = 0
+      }
       try {
         const text = wakePrompt(d.orgs, lastGood ? mcpPrefix(lastGood) : null)
         const sent = (submitting = { text, started: false })

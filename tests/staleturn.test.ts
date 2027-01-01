@@ -24,7 +24,7 @@ const TOOL = 'mcp__dashera__wake_status'
 const DESCRIPTION = 'Dashera wake. Each copy sends instance. The plugin reports turnStartedAt and deliveredMarker.'
 type Args = Record<string, unknown>
 
-async function live($: Engine, on: On, opts: { queue?: () => boolean; held?: () => boolean; slow?: boolean; description?: string } = {}) {
+async function live($: Engine, on: On, opts: { queue?: () => boolean; held?: () => boolean; slow?: boolean; drop?: () => boolean; description?: string } = {}) {
   const clock = mock.clock(on)
   const state = { answer: { pending: false, marker: null } as Record<string, unknown> }
   const calls: Args[] = []
@@ -45,6 +45,7 @@ async function live($: Engine, on: On, opts: { queue?: () => boolean; held?: () 
   })
   on('prompt.submit', async (_, e) => {
     prompts.push(e.text)
+    if (opts.drop?.()) return { drop: 'the engine refused it' }
     // Queued behind a running turn: no answer for longer than the plugin waits.
     if (opts.queue?.()) await clock.sleep(40_000)
     // Held: accepted at once, and no turn of its own yet.
@@ -493,4 +494,23 @@ test('after the last try, an ended session says it ended', async ($, on) => {
   r.state.answer = { pending: false, marker: null, ended: { at: '2027-01-01T00:00:00.000Z', by: 'session' } }
   await r.clock.advance(2 * MINUTE)
   expect(r.statuses.at(-1)).toBe(ENDED_STATUS)
+})
+
+test('newer work that replaces a refused retry gets all three tries', async ($, on) => {
+  let refuse = false
+  const r = await live($, on, { held: () => true, drop: () => refuse })
+  r.state.answer = { pending: true, marker: 'r1' }
+  await r.clock.advance(50_000)
+  await r.clock.advance(2 * MINUTE)
+  expect(r.prompts).toHaveLength(2)
+  // Its third try is refused, and newer work replaces it while it waits.
+  refuse = true
+  while (r.prompts.length < 3) await r.clock.advance(5_000)
+  r.state.answer = { pending: true, marker: 'r2' }
+  await r.clock.advance(40_000)
+  refuse = false
+  const refused = r.prompts.length
+  await r.clock.advance(90 * MINUTE)
+  expect(r.prompts.length - refused).toBe(3)
+  expect(r.statuses.at(-1)).toBe(NOT_ENTERING_STATUS)
 })
