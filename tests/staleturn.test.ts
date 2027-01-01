@@ -490,7 +490,7 @@ test('after the last try, an ended session says it ended', async ($, on) => {
   r.state.answer = { pending: true, marker: 'e1' }
   await r.clock.advance(60 * MINUTE)
   expect(r.statuses.at(-1)).toBe(NOT_ENTERING_STATUS)
-  r.state.answer = { ended: true }
+  r.state.answer = { pending: false, marker: null, ended: { at: '2027-01-01T00:00:00.000Z', by: 'session' } }
   await r.clock.advance(2 * MINUTE)
   expect(r.statuses.at(-1)).toBe(ENDED_STATUS)
 })
