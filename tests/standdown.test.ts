@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import { POLL_MS, notConnectedNote, STAND_DOWN_RECHECK_MS, STAND_DOWN_STATUS, wakePrompt } from '../hooks/register'
-import { trustDashera, withCheckIn } from './trust'
+import { trustDashera, withCheckIn, runsTurn } from './trust'
 
 // 0.3.5 (HG task 17215051, 12 Nov 2026): a copy Dashera tells to stand down
 // stops checking; an unconnected conversation's agent hears it once, after
@@ -28,8 +28,9 @@ test('standDown: stops checking, says so once, asks every 10 minutes, and comes 
     const text = JSON.stringify({ ...answer, pollSeconds: 15, session: { code: 'S-ABC123', name: 'CRM' } })
     return { result: [{ type: 'text', text }], text }
   })
-  on('prompt.submit', (_, e) => {
+  on('prompt.submit', async (_, e) => {
     prompts.push(e.text)
+    await runsTurn($, e.text)
     return { text: e.text }
   })
   on('ui.status', (_, e) => {
@@ -75,8 +76,9 @@ test('standDown drops a wake-up this copy was waiting to send', async ($, on) =>
     const text = JSON.stringify({ ...answer, pollSeconds: 15 })
     return { result: [{ type: 'text', text }], text }
   })
-  on('prompt.submit', (_, e) => {
+  on('prompt.submit', async (_, e) => {
     prompts.push(e.text)
+    await runsTurn($, e.text)
     return { text: e.text }
   })
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
@@ -110,8 +112,9 @@ test('not connected: the agent that tried to connect hears it once, with the plu
     })
     return { result: [{ type: 'text', text }], text }
   })
-  on('prompt.submit', (_, e) => {
+  on('prompt.submit', async (_, e) => {
     prompts.push(e.text)
+    await runsTurn($, e.text)
     return { text: e.text }
   })
   on('ui.status', () => ({ value: undefined }))

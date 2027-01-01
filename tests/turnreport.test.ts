@@ -2,7 +2,7 @@ import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
 import { POLL_MS, STUCK_TURN_MS, turnStartedAtToSend, wakePrompt } from '../hooks/register'
-import { trustDashera, withCheckIn } from './trust'
+import { trustDashera, withCheckIn, runsTurn } from './trust'
 
 // 0.3.6 (Who gets it receipts, 12 Nov 2026): the checks already running
 // carry the turn report: turnStartedAt while a main-loop turn runs, "none"
@@ -32,9 +32,10 @@ async function live($: Engine, on: On, opts: { description?: string } = {}) {
     const text = JSON.stringify({ ...state.answer, session: { code: 'S-C0721A', name: null }, pollSeconds: 15 })
     return { result: [{ type: 'text', text }], text }
   })
-  on('prompt.submit', (_, e) => {
+  on('prompt.submit', async (_, e) => {
     prompts.push(e.text)
     promptAt.push(calls.length)
+    await runsTurn($, e.text)
     return { text: e.text }
   })
   on('ui.status', () => ({ value: undefined }))

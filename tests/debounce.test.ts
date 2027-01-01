@@ -2,7 +2,7 @@ import type { On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { expect, mock, test } from 'claude-code/testing'
 import { POLL_MS, MIN_GAP_MS, WAKE_DEBOUNCE_MS, wakePrompt } from '../hooks/register'
-import { trustDashera, withCheckIn } from './trust'
+import { trustDashera, withCheckIn, runsTurn, turnStubs } from './trust'
 
 // 0.3.2 (11 Nov 2026): one wake-up per burst. The first new addressed item
 // starts a 20-second wait; everything in it gets one wake-up. Since 0.3.4 the
@@ -30,8 +30,10 @@ async function live($: Engine, on: On) {
     const text = JSON.stringify({ ...state.answer, session: { code: 'S-B0057A', name: null }, pollSeconds: 15 })
     return { result: [{ type: 'text', text }], text }
   })
-  on('prompt.submit', (_, e) => {
+  turnStubs(on)
+  on('prompt.submit', async (_, e) => {
     prompts.push(e.text)
+    await runsTurn($, e.text)
     return { text: e.text }
   })
   on('ui.status', () => ({ value: undefined }))

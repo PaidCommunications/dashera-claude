@@ -15,7 +15,7 @@ import { POLL_MS,
 } from '../hooks/register'
 import type { LiveCopyLease } from '../types'
 import { PLUGIN_VERSION } from '../hooks/version'
-import { trustDashera, withCheckIn } from './trust'
+import { trustDashera, withCheckIn, runsTurn, turnStubs } from './trust'
 
 // 0.3.8 (16 Nov 2026): one live copy per conversation. A conversation had
 // two copies of the plugin checking in from one process, and the copy
@@ -78,9 +78,12 @@ async function live($: Engine, on: On, opts: { description?: string; drop?: bool
     const text = JSON.stringify({ ...state.answer, session: { code: 'S-0C0FFE', name: null }, pollSeconds: 15 })
     return { result: [{ type: 'text', text }], text }
   })
-  on('prompt.submit', (_, e) => {
+  turnStubs(on)
+  on('prompt.submit', async (_, e) => {
     prompts.push(e.text)
-    return opts.drop ? { drop: 'busy' } : { text: e.text }
+    if (opts.drop) return { drop: 'busy' }
+    await runsTurn($, e.text)
+    return { text: e.text }
   })
   on('ui.status', (_, e) => {
     statuses.push(String(e.text))

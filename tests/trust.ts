@@ -26,3 +26,17 @@ export function trustDashera(on: unknown, prefixes: readonly string[] = TRUSTED)
 
 /** The store entry for the confirmed connectors, for a test that keeps a store of its own. */
 export const TRUST_SEED = { [TRUST_KEY]: { trusted: [...TRUSTED], declined: [] } }
+
+let turns = 0
+/** The app's side of a turn, for a test with no turn stand-ins of its own. */
+export function turnStubs(on: any) {
+  on('turn.start', (_: unknown, e: { turnId: string }) => ({ turnId: e.turnId }))
+  on('turn.complete', (_: unknown, e: { answer: string }) => ({ text: e.answer }))
+}
+
+/** What the app does with a prompt it takes: runs a turn whose text is the prompt. */
+export async function runsTurn($: any, text: string) {
+  const turnId = `ran-${++turns}`
+  await $.turn.start({ text, turnId })
+  await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false, turnId, reason: 'answer' })
+}
