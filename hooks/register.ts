@@ -876,6 +876,8 @@ export const OTHER_COPY_STATUS = 'Live on Dashera: another copy is active'
 export const NEWER_COPY_STATUS =
   'Live on Dashera: a newer copy of the plugin is active (remove this one)'
 /** What a copy whose prompts don't enter shows while it waits. */
+// A status line that only says this session is live, or has work waiting.
+const PLAIN_LIVE = /^(Live on Dashera|Dashera: new work waiting)( · S-\w+)?$/
 export const BROKEN_STATUS = 'Live on Dashera: prompts from this copy are not entering (handing over)'
 /** How long a prompt's submit result stays on the status line. */
 export const SUBMIT_SHOWN_MS = 60_000
@@ -1304,6 +1306,7 @@ export const register: Register = on => {
     }
     // What waited in the queue went with it (0.3.22).
     forgetQueued()
+    notEntering = false
     // The session ends (0.3.8): the interval and every timer end with it,
     // and the lease is given up. Not after a /clear or a resume: the process
     // goes on under another id, and no session.start follows to start again.
@@ -1579,7 +1582,9 @@ export const register: Register = on => {
     let submitClear: Timer | null = null
     const say = (text: string) => {
       shown = text
-      const line = notEntering ? NOT_ENTERING_STATUS : text
+      // Only the plain "live" lines give way: ended, paused, standing by and
+      // the rest say their own.
+      const line = notEntering && PLAIN_LIVE.test(text) ? NOT_ENTERING_STATUS : text
       void $.ui.status(submitNote ? `${line} · ${submitNote}` : line)
     }
     // The lease's writes; null when $.state can't be read (then this copy
@@ -1638,14 +1643,16 @@ export const register: Register = on => {
       if (!queuedMarker) return
       // A line that names no organization is for all of them.
       const forAll = queuedOrgs.length === 0 || due?.orgs.length === 0
+      const wanted = marker ?? due?.marker ?? queuedMarker
+      // Newer work than the lost line named hasn't been tried yet.
+      queueLost = wanted === queuedMarker ? queueLost + 1 : 0
       due = {
-        marker: marker ?? due?.marker ?? queuedMarker,
+        marker: wanted,
         orgs: forAll ? [] : [...new Set([...queuedOrgs, ...(due?.orgs ?? []), ...orgs])],
       }
       queuedMarker = null
       queuedText = null
       queuedOrgs = []
-      queueLost += 1
       if (queueLost < LOST_TRIES) return
       // Tried enough (a prompt can be accepted and never run): this one is
       // let go. The next new work gets its own tries.
@@ -1669,6 +1676,8 @@ export const register: Register = on => {
       // one stays due, and goes after that one's turn if it is still needed.
       if (queuedMarker && stillQueued(queuedAt, queuedIdleSince, now, queueLost)) return
       takeBackLost(null, [])
+      // That was its last try.
+      if (!due) return
       // A turn is open but shows no life (0.3.8): forget it and deliver. The
       // engine may still be running it (one long command); then it queues
       // the prompt behind it, and it counts as delivered at the next turn.
@@ -1692,11 +1701,12 @@ export const register: Register = on => {
         // What became of it, on the status line and to Dashera (0.3.8).
         // "entered" only says the prompt was accepted: delivered is when a
         // turn of its own starts.
-        const outcome = answer === 'entered' && !sent.started ? 'queued' : (answer ?? 'queued')
+        // A turn of its own that began outweighs a late or refused answer.
+        const outcome = sent.started ? 'entered' : answer === 'entered' ? 'queued' : (answer ?? 'queued')
         await recordDelivery(outcome, pastStale ? 'a turn looked stuck; wake-up' : 'wake-up', now)
         // No answer in time: it waits in the engine's queue, which runs it
         // once the session is idle.
-        if (answer === 'dropped') {
+        if (outcome === 'dropped') {
           retryAt = ((await within($.clock.now(), CLOCK_READ_MS)) ?? now) + RETRY_DROPPED_MS
           return
         }
@@ -2184,6 +2194,7 @@ export const register: Register = on => {
         // prompt in this conversation.
         if (answer.ended) {
           endedPause = true
+          notEntering = false
           sessionCode = null
           codeConnected = false
           say(ENDED_STATUS)

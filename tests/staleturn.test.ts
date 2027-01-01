@@ -10,7 +10,7 @@ import {
   stillQueued,
   TURN_IDLE_MS,
   turnIsLive,
-  wakePrompt, LOST_TRIES, NOT_ENTERING_STATUS } from '../hooks/register'
+  wakePrompt, LOST_TRIES, NOT_ENTERING_STATUS, ENDED_STATUS } from '../hooks/register'
 import { trustDashera, withCheckIn, runsTurn } from './trust'
 
 // 0.3.8 (Wake test 3, 16 Nov 2026): after a clean app restart a task
@@ -24,7 +24,7 @@ const TOOL = 'mcp__dashera__wake_status'
 const DESCRIPTION = 'Dashera wake. Each copy sends instance. The plugin reports turnStartedAt and deliveredMarker.'
 type Args = Record<string, unknown>
 
-async function live($: Engine, on: On, opts: { queue?: () => boolean; held?: () => boolean; description?: string } = {}) {
+async function live($: Engine, on: On, opts: { queue?: () => boolean; held?: () => boolean; slow?: boolean; description?: string } = {}) {
   const clock = mock.clock(on)
   const state = { answer: { pending: false, marker: null } as Record<string, unknown> }
   const calls: Args[] = []
@@ -49,6 +49,8 @@ async function live($: Engine, on: On, opts: { queue?: () => boolean; held?: () 
     if (opts.queue?.()) await clock.sleep(40_000)
     // Held: accepted at once, and no turn of its own yet.
     else if (!opts.held?.()) await runsTurn($, e.text)
+    // Its turn began, and the submit answers after the plugin stopped waiting.
+    if (opts.slow) await clock.sleep(40_000)
     return { text: e.text }
   })
   on('ui.status', (_, e) => {
@@ -455,4 +457,40 @@ test('after the last try Dashera is told the prompt was dropped and delivery is 
   expect(r.calls.some(c => c.deliveryResult === 'entered')).toBe(false)
   expect(r.calls.some(c => c.deliveryResult === 'dropped')).toBe(true)
   expect(r.calls.some(c => c.deliveryBroken === true)).toBe(true)
+})
+
+test('newer work arriving on a lost line gets all three tries of its own', async ($, on) => {
+  const r = await live($, on, { held: () => true })
+  r.state.answer = { pending: true, marker: 'n1' }
+  await r.clock.advance(50_000)
+  await r.clock.advance(2 * MINUTE)
+  expect(r.prompts).toHaveLength(2)
+  // B arrives while A's second line waits.
+  r.state.answer = { pending: true, marker: 'n2' }
+  await r.clock.advance(90 * MINUTE)
+  expect(r.prompts).toHaveLength(5)
+  expect(r.statuses.at(-1)).toBe(NOT_ENTERING_STATUS)
+})
+
+test('a turn that started is delivered though the submit answers after the wait', async ($, on) => {
+  const r = await live($, on, {
+    slow: true,
+    description: `${DESCRIPTION} Takes deliveryResult and deliveryBroken.`,
+  })
+  r.state.answer = { pending: true, marker: 's1' }
+  await r.clock.advance(60 * MINUTE)
+  expect(r.prompts).toHaveLength(1)
+  expect(r.calls.filter(c => c.deliveredMarker === 's1')).toHaveLength(1)
+  expect(r.calls.some(c => c.deliveryResult === 'queued')).toBe(false)
+  expect(r.calls.some(c => c.deliveryResult === 'entered')).toBe(true)
+})
+
+test('after the last try, an ended session says it ended', async ($, on) => {
+  const r = await live($, on, { held: () => true })
+  r.state.answer = { pending: true, marker: 'e1' }
+  await r.clock.advance(60 * MINUTE)
+  expect(r.statuses.at(-1)).toBe(NOT_ENTERING_STATUS)
+  r.state.answer = { ended: true }
+  await r.clock.advance(2 * MINUTE)
+  expect(r.statuses.at(-1)).toBe(ENDED_STATUS)
 })
